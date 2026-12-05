@@ -8,10 +8,7 @@ The website, [HLstatsZ web](https://github.com/SnipeZilla/hlstatsz-web), shows t
 - [Windows](#windows)
 - [Linux](#linux)
 - [Game servers](#game-servers)
-- [How much can it handle?](#how-much-can-it-handle)
 - [Something doesn't work?](#something-doesnt-work)
-
-Every step is a line to copy and paste.
 
 ---
 
@@ -48,46 +45,21 @@ If your host has its own firewall (in its control panel), open the port there to
 
 ### Database settings (recommended)
 
-HLstatsZ writes to the database all the time. With these settings, MariaDB or MySQL keeps up with it easily,
-from a small VPS to a big machine with many game servers. Pick the block closest to your machine.
+HLstatsZ writes to the database all the time. With these settings, MariaDB or MySQL keeps up with it, from a
+small VPS to a big server with many game servers.
 
-**A small VPS** (2 GB of RAM, 2 cores):
-
-```ini
-[mysqld]
-default_storage_engine         = InnoDB
-
-# Memory for the database: about half of the RAM.
-# Best when the whole database fits in it.
-innodb_buffer_pool_size        = 1G
-innodb_log_file_size           = 512M
-innodb_log_buffer_size         = 64M
-
-# Saves the changes to disk once a second, not after each one: much faster, and still safe.
-innodb_flush_log_at_trx_commit = 2
-
-# For an SSD. For a hard disk: 200 and 400.
-innodb_io_capacity             = 2000
-innodb_io_capacity_max         = 4000
-
-# The number of CPU cores (not threads)
-innodb_read_io_threads         = 2
-innodb_write_io_threads        = 2
+> These values fit a small VPS: 2 GB of RAM and 2 cores
 ```
-
-**A dedicated machine** (64 GB of RAM, 8 cores):
-
-```ini
 [mysqld]
 default_storage_engine         = InnoDB
 
-# Memory for the database: about 75% of the RAM when the machine runs only the database, HLstatsZ and a website.
-# About half when it runs more than that.
+# Memory for the database: about 75% of the RAM.
+# Best when the whole database fits in it.
 innodb_buffer_pool_size        = 48G
 innodb_log_file_size           = 2G
 innodb_log_buffer_size         = 256M
 
-# Saves the changes to disk once a second, not after each one: much faster, and still safe.
+# Saves the changes to disk once a second, not after each one: much faster while remaining sufficiently durable.
 innodb_flush_log_at_trx_commit = 2
 
 # For an SSD. For a hard disk: 200 and 400.
@@ -99,8 +71,28 @@ innodb_read_io_threads         = 8
 innodb_write_io_threads        = 8
 ```
 
-Between the two: keep the same lines, with your RAM and your cores.
+>These values fit dedicated machine: 64 GB of RAM and 8 cores
+```
+[mysqld]
+default_storage_engine         = InnoDB
 
+# Memory for the database: about half of the RAM, or 75% when the machine runs only the database, HLstatsZ and a website.
+# Best when the whole database fits in it.
+innodb_buffer_pool_size        = 1G
+innodb_log_file_size           = 512M
+innodb_log_buffer_size         = 64M
+
+# Saves the changes to disk once a second, not after each one: much faster while remaining sufficiently durable.
+innodb_flush_log_at_trx_commit = 2
+
+# For an SSD. For a hard disk: 200 and 400.
+innodb_io_capacity             = 2000
+innodb_io_capacity_max         = 4000
+
+# The number of CPU cores (not threads)
+innodb_read_io_threads         = 2
+innodb_write_io_threads        = 2
+```
 **Windows:** right-click the Start button > **Terminal (Admin)** or **Windows PowerShell (Admin)**, and open the
 file in Notepad (put your MariaDB version in the path):
 
@@ -190,13 +182,6 @@ PathPerl   "C:\Strawberry\perl\bin\perl.exe"
 PathAwards "C:\hlz\hlstats-awards.pl"
 ```
 
-Importing bans (optional): banned players are taken out of the rankings. Open `importbans.pl` with Notepad, fill in
-your bans database at the top (SourceBans or AMXBans), then:
-
-```ini
-PathBans   "C:\hlz\importbans.pl"
-```
-
 ### 5. Open the port
 
 Right-click the Start button > **Terminal (Admin)** or **Windows PowerShell (Admin)**, and paste:
@@ -277,18 +262,15 @@ DBName     "hlstats"
 DBDriver   "mariadb"
 ```
 
-Daily awards (optional), in the same file:
+**Daily awards**
 
 ```ini
 PathPerl   "/usr/bin/perl"
 PathAwards "/opt/hlstatsz/hlstats-awards.pl"
 ```
-
-Importing bans (optional): banned players are taken out of the rankings. Fill in your bans database at the top of
-`importbans.pl` (SourceBans or AMXBans), then:
-
+**Importing bans (optional):** Edit importbans.pl and configure at least one of the supported Bans databases (Sourcebans or AMXBans).
 ```ini
-PathBans   "/opt/hlstatsz/importbans.pl"
+PathBans "/opt/hlstatsz/importbans.pl"
 ```
 
 With WinSCP instead: open `/opt/hlstatsz`, right-click `hlstats.conf` > **Edit**.
@@ -374,31 +356,6 @@ Add `-usercon` to the server's launch options.
 Then add the server in the website's admin panel, with the same RCON password: [Add a server](GUIDE.md#add-a-server)
 in GUIDE.md. It shows up in the website after its first logs.
 
-> [!TIP]
-> No game server yet, or tired of restarting them by hand? [SZM, SnipeZilla Server Manager 2](https://github.com/SnipeZilla/szm)
-> installs, updates and restarts game servers from a web page, on Windows and Linux. It is one file to run, and it
-> installs SourceMod, AMX Mod X and CounterStrikeSharp for you: the plugins above go on top.
-
----
-
-## How much can it handle?
-
-More than you think. HLstatsZ is light: one process for all your game servers, that never waits and writes to
-the database in batches. And you don't have to believe it: the profiler measures it on your machine.
-
-1. In `hlstats.conf`, set `Profile 1`.
-2. Restart HLstatsZ: `hlstatsz.ps1` (Windows) or `sudo bash hlstatsz.sh` (Linux), then `1`.
-3. Let it run while your game servers are busy: an evening is good, a whole day is better.
-4. On your PC, open `profile\hlstatsz_profile_viewer.html` in a browser (it is in the ZIP too), and drop
-   `hlstatsz_profile.log` on it. The log is in the `profile` folder of HLstatsZ: on Linux, copy it to your PC
-   with WinSCP.
-5. Set `Profile 0` and restart.
-
-The page shows how busy the daemon is at your peak, how many game servers it can handle with ease, and what it
-is waiting for when it waits. How to read it: [Check the load](GUIDE.md#check-the-load-the-profiler) in GUIDE.md.
-
-The log never takes more than about 10 MB, and the page works without internet: nothing is sent anywhere.
-
 ---
 
 ## Something doesn't work?
@@ -416,7 +373,7 @@ See what the daemon says:
 
 - **Linux:** `journalctl -u hlstatsz -n 50`
 
-Not enough to see? Set `DebugLevel 1` in `hlstats.conf` and restart: the daemon says more.
+Set `DebugLevel 1` in `hlstats.conf` and restart.
 Set it back to `0` when everything works.
 
 The usual causes:
@@ -425,8 +382,4 @@ The usual causes:
 - **`Can't locate Mojo/IOLoop.pm`** or **`GeoIP binary lookup but module not found`**: Windows step 3, or Linux step 1.
 - **`Connection attempt 1 failed:`** with nothing after it: the driver in `DBDriver` isn't installed. Run the check
   of Windows step 3 or Linux step 1, or set `DBDriver "mysql"`.
-- **No stats**: port 27500 is closed (Windows firewall, ufw, or your host's firewall), `DAEMON_IP` is wrong on the
-  game server, or the server isn't [added in the admin panel](GUIDE.md#add-a-server) yet.
-- **It works, but is it keeping up?** The [profiler](#how-much-can-it-handle) answers that.
-
-Still stuck? Ask on [snipezilla.com](https://snipezilla.com).
+- **No stats**: port 27500 is closed (Windows firewall, ufw, or your host's firewall), or `DAEMON_IP` is wrong on the game server.

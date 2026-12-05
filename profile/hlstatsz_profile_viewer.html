@@ -16,14 +16,14 @@
   color-scheme:light;
   --page:#f9f9f7; --surface:#fcfcfb; --ink:#0b0b0b; --ink2:#52514e; --muted:#898781; --grid:#e1e0d9; --axis:#c3c2b7;
   --border:rgba(11,11,11,.10); --wash:rgba(11,11,11,.04); --dim:rgba(249,249,247,.74);
-  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4; --de:#b5b4ac;
+  --s1:#2a78d6; --s2:#eb6834; --s3:#1baf7a; --s4:#eda100; --s5:#e87ba4; --s6:#8a63d2; --de:#b5b4ac;
   --good:#0ca30c; --warn:#fab219; --crit:#d03b3b;
 }
 @media (prefers-color-scheme:dark){:root{
   color-scheme:dark;
   --page:#0d0d0d; --surface:#1a1a19; --ink:#f0efec; --ink2:#c3c2b7; --muted:#898781; --grid:#2c2c2a; --axis:#383835;
   --border:rgba(255,255,255,.10); --wash:rgba(255,255,255,.05); --dim:rgba(13,13,13,.72);
-  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181; --de:#5f5e5a;
+  --s1:#3987e5; --s2:#d95926; --s3:#199e70; --s4:#c98500; --s5:#d55181; --s6:#9a7ce6; --de:#5f5e5a;
 }}
 *{box-sizing:border-box}
 body{margin:0;background:var(--page);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
@@ -130,7 +130,7 @@ svg.tchart{cursor:crosshair;user-select:none;-webkit-user-select:none;touch-acti
 .dot{fill:var(--s1);stroke:var(--surface);stroke-width:2}
 .dot.froze{fill:var(--crit)}
 .dot.on{stroke:var(--ink)}
-.p-held{fill:var(--de)} .p-perl{fill:var(--s1)} .p-db{fill:var(--s2)} .p-rcon{fill:var(--s3)} .p-sent{fill:var(--s4)} .p-other{fill:var(--s5)}
+.p-held{fill:var(--de)} .p-perl{fill:var(--s1)} .p-plug{fill:var(--s6)} .p-db{fill:var(--s2)} .p-rcon{fill:var(--s3)} .p-sent{fill:var(--s4)} .p-other{fill:var(--s5)}
 .p-rest{fill:var(--de)}
 .pz{fill:var(--de)} .pz.w{fill:var(--warn)} .pz.c{fill:var(--crit)}
 .thr{stroke-width:1;stroke-dasharray:4 3;fill:none} .thr.w{stroke:var(--warn)} .thr.c{stroke:var(--crit)}
@@ -153,6 +153,8 @@ td.n,th.n{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
 td.k{font-family:Consolas,"SF Mono",Menlo,monospace;font-size:12px;word-break:break-word}
 td.k small{color:var(--ink2);font-size:11.5px}
 td .meter{height:6px;border-radius:3px;background:var(--s2);min-width:2px;margin-top:5px}
+td .meter.plug{background:var(--s6)}
+#plg td.k{min-width:150px}
 td i.sw{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:7px;vertical-align:-1px}
 tr.foot td{color:var(--ink2);border-bottom:0}
 tr.pick{cursor:pointer}
@@ -270,6 +272,12 @@ footer{color:var(--muted);font-size:12px;text-align:center;margin-top:8px}
     </section>
 
     <section class="panel">
+      <h3>Plugins<span class="over" data-over="low"></span></h3>
+      <div class="sub">What each plugin call took: a hook, a timer, an answer it asked for. <b>Time</b> is all of it, with the database and RCON it waited for; <b>code</b> is its own code alone, the Plugins part of the busy time. The profiler lists the 8 heaviest plugin calls of each interval, so small ones are undercounted.</div>
+      <div class="tablewrap" id="plg"></div>
+    </section>
+
+    <section class="panel">
       <h3>Pauses and events<span class="over" data-over="low"></span></h3>
       <div class="sub" id="evsub">The daemon runs one event loop for every game server: during a pause, no server's lines are handled. They wait in the UDP buffer and are handled after. Click a row to zoom on it.</div>
       <div class="tablewrap" id="ev"></div>
@@ -309,6 +317,14 @@ function parseLog(text) {
       it.info = { version: g(/HLstatsZ (\S+)/), interval: +g(/interval=(\d+(?:\.\d+)?)s/) || DEF_INTERVAL, debug: g(/debug=(\d+)/),
                   os: g(/os=(\S+)/), perl: g(/perl=([\d.]+)/) };
     } else if ((k = /^idle (\d+(?:\.\d+)?)s/.exec(rest))) { it.kind = 'idle'; it.secs = +k[1]; }
+    else if ((k = /^plugins (.*)$/.exec(rest))) {
+      // The plugin calls of the interval of the line before: name, calls, time with what they waited for, their code alone
+      it.kind = 'plugins'; it.calls = [];
+      for (const p of k[1].split(' | ')) {
+        const s = /^(.*) n=(\d+) (\d+(?:\.\d+)?)ms(?: \(code (\d+(?:\.\d+)?)ms\))?$/.exec(p.trim());
+        if (s) it.calls.push({ k: s[1], n: +s[2], ms: +s[3], code: s[4] == null ? +s[3] : +s[4] });
+      }
+    }
     else if (rest.indexOf('lines=') >= 0) {
       it.kind = 'data';
       const cut = rest.search(/ ::(?: |$)/);
@@ -326,8 +342,8 @@ function parseLog(text) {
 
 function blankRow(it, dt, session) {
   return { date: it.date, time: it.time, abs: it.abs, dt, v: 2, idle: true, session, lines: 0, total: null, handle: 0, timer: 0, db: 0, dbCalls: 0,
-           rcon: 0, rconCalls: 0, sent: 0, sentCalls: 0, lookup: 0, lookupCalls: 0, out: 0, outCalls: 0, busy: 0, cpu: null, stall: 0, late: 0, stmts: [],
-           servers: null, players: null, slots: null, top: null };
+           rcon: 0, rconCalls: 0, sent: 0, sentCalls: 0, lookup: 0, lookupCalls: 0, out: 0, outCalls: 0, plugins: 0, pluginCalls: 0, busy: 0, cpu: null,
+           stall: 0, late: 0, stmts: [], plugs: [], servers: null, players: null, slots: null, top: null };
 }
 function clock(abs) { const s = ((abs % 86400) + 86400) % 86400, p = n => String(Math.floor(n)).padStart(2, '0'); return `${p(s / 3600)}:${p(s % 3600 / 60)}:${p(s % 60)}`; }
 function day(abs) { return new Date(abs * 1000).toISOString().slice(0, 10); }
@@ -337,6 +353,8 @@ function buildRows(items) {
   const rows = [];
   let session = { interval: DEF_INTERVAL }, pending = null, stopped = null, any = false, prev = null, v1day = 0;
   for (const it of items) {
+    // (the plugin calls of the interval just read)
+    if (it.kind === 'plugins') { const last = rows[rows.length - 1]; if (last && !last.idle) last.plugs = it.calls; continue; }
     if (it.kind === 'start') {
       // clean: the run before it ended with a "stop" line (null: not known, the log begins here or the first profiler wrote it)
       session = Object.assign({}, it.info, { clean: any && !(prev && prev.v === 1) ? stopped === true : null });
@@ -359,6 +377,7 @@ function buildRows(items) {
       const r = { date: it.date, time: it.time, abs: it.abs, v, idle: false, session, lines: f.lines || 0, total: f.total == null ? null : f.total,
                   handle: f.handle || 0, timer: f.timer || 0, db: f.db || 0, dbCalls: c.db || 0, rcon: f.rcon || 0, rconCalls: c.rcon || 0,
                   sent: f.rcon_sent || 0, sentCalls: c.rcon_sent || 0, lookup: f.lookup || 0, lookupCalls: c.lookup || 0, out: f.out || 0, outCalls: c.out || 0,
+                  plugins: f.plugins || 0, pluginCalls: c.plugins || 0, plugs: [],
                   busy: f.busy == null ? null : f.busy, cpu: f.cpu == null ? null : f.cpu, stall: f.stall == null ? null : f.stall, stmts: it.stmts,
                   servers: f.servers == null ? null : f.servers, players: f.players == null ? null : f.players, slots: f.slots == null ? null : f.slots,
                   top: f.top == null ? null : f.top };
@@ -393,8 +412,8 @@ function buildRows(items) {
 function derive(r) {
   const known = r.db + r.rcon + r.sent + r.lookup + r.out;
   if (r.v === 2) {
-    r.busy    = Math.max(r.busy || 0, known);
-    r.perl    = Math.max(0, r.busy - known);                              // the daemon's own Perl code
+    r.busy    = Math.max(r.busy || 0, known + r.plugins);
+    r.perl    = Math.max(0, r.busy - known - r.plugins);                  // the daemon's own Perl code (not its plugins')
     r.stallMs = r.stall || 0;
     r.unacc   = r.stallMs >= PAUSE_MS ? Math.max(0, r.stallMs - r.busy) : 0; // a long pause no timed work explains
   } else {
@@ -444,7 +463,7 @@ function lineOverhead(rows) {
   for (const r of rows) {
     if (r.v !== 2 || r.cpu == null) { g = null; continue; }
     if (!g || r.start) g = { y: 0, t: 0, l: 0, w: 0, n: 0 };
-    g.y += r.cpu - r.perl - r.out;                      // processor time outside the daemon's own timed code
+    g.y += r.cpu - r.perl - r.plugins - r.out;          // processor time outside the timed code (the daemon's and its plugins')
     g.t += r.dt; g.l += r.lines; g.w += r.db + r.rcon + r.sent + r.lookup;   // waits use a little processor time too
     if (++g.n === 12) { G.push(g); g = null; }
   }
@@ -484,6 +503,7 @@ const CAUSE = {
   db:         'in the database',
   lookup:     'in a lookup (GeoIP, DNS or the query of a new server)',
   out:        'writing its own output (DebugLevel)',
+  plugins:    'in the code of a plugin',
   unmeasured: 'held up outside all the timed work (the machine, or code the profiler does not time)',
   code:       'in its own Perl code (no database, RCON or lookup in it)',
   v1code:     'while handling lines, on something that is neither the database nor RCON',
@@ -491,7 +511,7 @@ const CAUSE = {
 // What a long pause was spent on. Messages sent without waiting ("rcon_sent") are quick: when they take long, the
 // connection was being opened first (the first contact with a game server waits for it, 2 s at most)
 function freezeCause(r) {
-  const parts = [['rcon', r.rcon], ['connect', r.sent], ['db', r.db], ['lookup', r.lookup], ['out', r.out]].sort((a, b) => b[1] - a[1]);
+  const parts = [['rcon', r.rcon], ['connect', r.sent], ['db', r.db], ['lookup', r.lookup], ['out', r.out], ['plugins', r.plugins]].sort((a, b) => b[1] - a[1]);
   if (parts[0][1] >= 0.5 * r.stallMs) return parts[0][0];
   if (r.unacc >= 0.5 * r.stallMs) return 'unmeasured';
   return r.v === 2 ? 'code' : 'v1code';
@@ -511,18 +531,20 @@ function cadence(at) {
 // Everything the page says about a period
 function analyze(rows, perLine = null) {
   const A = { n: rows.length, lines: 0, secs: 0, events: [], freezes: [], hiccups: [], slowRcon: [], starts: [], killed: 0, hasCpu: false, perLine,
-              tot: { perl: 0, recv: 0, sent: 0, db: 0, rcon: 0, lookup: 0, out: 0, unacc: 0, occ: 0, busy: 0, cpu: 0, cpuSecs: 0 },
-              calls: { db: 0, rcon: 0, sent: 0, lookup: 0, out: 0 } };
-  const stm = new Map();
+              tot: { perl: 0, plugins: 0, recv: 0, sent: 0, db: 0, rcon: 0, lookup: 0, out: 0, unacc: 0, occ: 0, busy: 0, cpu: 0, cpuSecs: 0 },
+              calls: { db: 0, rcon: 0, sent: 0, lookup: 0, out: 0, plugins: 0 }, hasPlugins: false };
+  const stm = new Map(), plg = new Map();
   let peak = null, worst = null, loadPerl = 0, loadCpu = 0;
   rows.forEach((r, i) => {
     A.lines += r.lines; A.secs += r.dt;
-    for (const k of ['perl', 'recv', 'sent', 'db', 'rcon', 'lookup', 'out', 'unacc', 'occ', 'busy']) A.tot[k] += r[k];
+    for (const k of ['perl', 'plugins', 'recv', 'sent', 'db', 'rcon', 'lookup', 'out', 'unacc', 'occ', 'busy']) A.tot[k] += r[k];
     A.calls.db += r.dbCalls; A.calls.rcon += r.rconCalls; A.calls.sent += r.sentCalls; A.calls.lookup += r.lookupCalls; A.calls.out += r.outCalls;
+    A.calls.plugins += r.pluginCalls;
+    if (r.pluginCalls || r.plugs.length) A.hasPlugins = true;
     if (r.cpu != null) { A.hasCpu = true; A.tot.cpu += r.cpu; A.tot.cpuSecs += r.dt; }
     if (!peak || r.rate > peak.rate) peak = r;
     if (!r.frozen && r.lines > 0 && (!worst || r.pct > worst.pct)) worst = r;
-    if (r.lines >= 50 && r.cpu != null) { loadPerl += r.perl; loadCpu += r.cpu; }
+    if (r.lines >= 50 && r.cpu != null) { loadPerl += r.perl + r.plugins; loadCpu += r.cpu; }
     let slowest = null;
     for (const s of r.stmts) {
       let a = stm.get(s.k); if (!a) stm.set(s.k, a = { k: s.k, n: 0, ms: 0, worst: 0, iv: 0, at: [] });
@@ -530,8 +552,15 @@ function analyze(rows, perLine = null) {
       const avg = s.ms / s.n; if (avg > a.worst) a.worst = avg;
       if (!slowest || avg > slowest.avg) slowest = { k: s.k, avg };
     }
-    // Worth listing: a start, a pause of HICCUP_MS or more, a slow game server, a slow query
-    const e = { r, what: [], kind: null, cause: null, slowest: null, slowQ: [] };
+    let slowPlug = null;
+    for (const p of r.plugs) {
+      let a = plg.get(p.k); if (!a) plg.set(p.k, a = { k: p.k, n: 0, ms: 0, code: 0, worst: 0, iv: 0, at: [] });
+      a.n += p.n; a.ms += p.ms; a.code += p.code; a.iv++; if (r.abs != null) a.at.push(r.abs);
+      const avg = p.code / p.n; if (p.ms / p.n > a.worst) a.worst = p.ms / p.n;
+      if (!slowPlug || avg > slowPlug.avg) slowPlug = { k: p.k, avg };
+    }
+    // Worth listing: a start, a pause of HICCUP_MS or more, a slow game server, a slow query, a slow plugin
+    const e = { r, what: [], kind: null, cause: null, slowest: null, slowPlug: null, slowQ: [], slowP: [] };
     if (r.start && (i > 0 || r.start.clean === false)) {
       A.starts.push(r); if (r.start.clean === false) A.killed++;
       e.kind = 'start';
@@ -539,15 +568,17 @@ function analyze(rows, perLine = null) {
                   (r.start.clean === false ? '. The run before it did not stop normally: it was ended by force, or it crashed' : ''));
     }
     if (r.hiccup) {
-      e.kind = r.frozen ? 'freeze' : 'hiccup'; e.cause = freezeCause(r); e.slowest = slowest;
+      e.kind = r.frozen ? 'freeze' : 'hiccup'; e.cause = freezeCause(r); e.slowest = slowest; e.slowPlug = slowPlug;
       (r.frozen ? A.freezes : A.hiccups).push({ r, cause: e.cause });
       const secs = r.stallMs >= 1000 ? (r.stallMs / 1000).toFixed(1) + ' s' : Math.round(r.stallMs) + ' ms';
       e.what.push((r.v === 2 ? `Stopped ${secs} ` : `Stopped at least ${secs} `) + CAUSE[e.cause] +
-                  (e.cause === 'db' && slowest ? ' (' + slowest.k + ')' : '') + (e.cause === 'rcon' ? `: ${Math.round(r.rcon)} ms for ${r.rconCalls} commands` : ''));
+                  (e.cause === 'db' && slowest ? ' (' + slowest.k + ')' : '') + (e.cause === 'plugins' && slowPlug ? ' (' + slowPlug.k + ')' : '') +
+                  (e.cause === 'rcon' ? `: ${Math.round(r.rcon)} ms for ${r.rconCalls} commands` : ''));
     }
     if (r.rconCalls && r.rcon / r.rconCalls >= 500) { A.slowRcon.push(r); if (e.cause !== 'rcon') e.what.push(`Slow answer from a game server (RCON): ${Math.round(r.rcon)} ms for ${r.rconCalls} commands`); }
     for (const s of r.stmts) if (s.ms / s.n >= 200) { e.slowQ.push(s); if (!(e.cause === 'db' && slowest && slowest.k === s.k)) e.what.push(`Slow query: ${s.k} took ${Math.round(s.ms / s.n)} ms`); }
-    if (e.what.length) { if (!e.kind) e.kind = e.slowQ.length ? 'slowq' : 'slowrcon'; A.events.push(e); }
+    for (const p of r.plugs) if (p.code / p.n >= 200) { e.slowP.push(p); if (!(e.cause === 'plugins' && slowPlug && slowPlug.k === p.k)) e.what.push(`Slow plugin: ${p.k} took ${Math.round(p.code / p.n)} ms in its code`); }
+    if (e.what.length) { if (!e.kind) e.kind = e.slowQ.length ? 'slowq' : e.slowP.length ? 'slowplug' : 'slowrcon'; A.events.push(e); }
   });
   A.pauses = A.freezes.length + A.hiccups.length;
   A.peak = peak; A.worst = worst;
@@ -592,6 +623,9 @@ function analyze(rows, perLine = null) {
   }
   A.stmts = [...stm.values()].sort((a, b) => b.ms - a.ms);
   for (const s of A.stmts) s.cadence = cadence(s.at);
+  A.plugs = [...plg.values()].sort((a, b) => b.ms - a.ms);
+  for (const p of A.plugs) p.cadence = cadence(p.at);
+  A.slowPlug = A.plugs.filter(p => p.code / p.n >= 100).sort((a, b) => b.code / b.n - a.code / a.n);
   A.slowStm = A.stmts.filter(s => s.ms / s.n >= 100);
   // Its own code took longer than the processor time the whole daemon got: it was waiting for the processor
   A.starvedShare = loadPerl >= 500 && loadPerl > loadCpu ? (loadPerl - loadCpu) / loadPerl : 0;
@@ -681,16 +715,17 @@ const shortName = k => splitName(k)[0];
 const PARTS = [
   ['unacc', 'p-held',  'Held up, not timed', 'A pause of 100 ms or more that no timed work explains: the machine, or code the profiler does not time'],
   ['perl',  'p-perl',  'Perl code',          'The daemon\'s own code: handling the lines, its timers, and receiving the lines (estimated from the processor time)'],
+  ['plugins', 'p-plug', 'Plugins',           'The code of the plugins: their hooks, timers and the answers they asked for. The database and RCON they wait for are in those parts'],
   ['db',    'p-db',    'Database',           'SQL statements'],
   ['rcon',  'p-rcon',  'RCON, waiting',      'Commands that wait for the game server\'s answer: 2 s at most'],
   ['sent',  'p-sent',  'RCON, sending',      'Messages sent without waiting for an answer. Long only when the connection is opened first (2 s at most)'],
   ['other', 'p-other', 'Lookups & output',   'GeoIP, DNS, the query of a new game server, and the DebugLevel output'],
 ];
-const PCOLOR = { 'p-held': 'var(--de)', 'p-perl': 'var(--s1)', 'p-db': 'var(--s2)', 'p-rcon': 'var(--s3)', 'p-sent': 'var(--s4)', 'p-other': 'var(--s5)' };
-const LEGEND_ORDER = ['perl', 'db', 'rcon', 'sent', 'other', 'unacc'];
+const PCOLOR = { 'p-held': 'var(--de)', 'p-perl': 'var(--s1)', 'p-plug': 'var(--s6)', 'p-db': 'var(--s2)', 'p-rcon': 'var(--s3)', 'p-sent': 'var(--s4)', 'p-other': 'var(--s5)' };
+const LEGEND_ORDER = ['perl', 'plugins', 'db', 'rcon', 'sent', 'other', 'unacc'];
 const partVal = (r, key) => key === 'perl' ? r.perl + r.recv : r[key];
 const SHORT = { rcon: 'waiting for an RCON answer', connect: 'opening an RCON connection', db: 'in the database', lookup: 'in a lookup', out: 'writing output',
-                unmeasured: 'held up, not timed', code: 'in its own code', v1code: 'handling lines' };
+                plugins: 'in a plugin', unmeasured: 'held up, not timed', code: 'in its own code', v1code: 'handling lines' };
 
 const CHARTS = [
   { id: 'load',  title: 'Load',     unit: 'log lines a second' },
@@ -701,7 +736,7 @@ const CHARTS = [
   { id: 'pause', title: 'Pauses',   unit: 'longest stop of the event loop in each @, log scale' },
 ];
 
-let ALL = [], NAMES = [], PERLINE = null, R0 = 0, R1 = 0, dated = false, manyDays = false, ASSUME = null, LAST = null, SEL = null, STM_ALL = false;
+let ALL = [], NAMES = [], PERLINE = null, R0 = 0, R1 = 0, dated = false, manyDays = false, ASSUME = null, LAST = null, SEL = null, STM_ALL = false, PLG_ALL = false;
 let VIEW = null, hover = null, drag = null, raf = 0, NAVG = null, navMode = null;
 const when = r => (manyDays && r.date ? r.date.slice(5) + ' ' : '') + r.time;
 const intervalOf = A => (A && A.info && A.info.interval) || DEF_INTERVAL;
@@ -713,7 +748,7 @@ function show(files) {
   if (!merged.rows.length) { alert('No profiler lines found in ' + files.map(f => f.name).join(', ') + '.'); return; }
   ALL = merged.rows; NAMES = merged.names; PERLINE = merged.perLine;
   ALL.forEach((r, i) => { r.ix = i; });
-  R0 = 0; R1 = ALL.length - 1; ASSUME = null; SEL = null; STM_ALL = false;
+  R0 = 0; R1 = ALL.length - 1; ASSUME = null; SEL = null; STM_ALL = false; PLG_ALL = false;
   dated = ALL.every(r => r.date);
   manyDays = dated && ALL[0].date !== ALL[ALL.length - 1].date;
   $('#start').hidden = true; $('#main').hidden = false;
@@ -741,7 +776,7 @@ function render() {
   // While a handle of the period is dragged, the panels below the charts wait for it to be let go
   if (navMode) return;
   setOver('low');
-  renderBudget(A, zoomed); renderScatter(rows, A); renderStmts(A); renderEvents(A);
+  renderBudget(A, zoomed); renderScatter(rows, A); renderStmts(A); renderPlugins(A); renderEvents(A);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -773,10 +808,16 @@ function renderVerdict(A) {
     li.push([B(plural(A.pauses, 'pause') + ' of 250 ms or more'), (A.freezes.length ? ` (${A.freezes.length} over 1 s)` : '') + `, the longest ${ms(m.r.stallMs)} at ${when(m.r)}: ${why}.`]);
   }
   for (const s of A.slowStm.slice(0, 2)) li.push([B('Slow query '), el('code', null, s.k), `: ${plural(s.n, 'call')}, about ${f0(s.ms / s.n)} ms each.`]);
+  for (const p of A.slowPlug.slice(0, 2)) li.push([B('Slow plugin '), el('code', null, p.k), `: ${plural(p.n, 'call')}, about ${f0(p.code / p.n)} ms of code each.`]);
   if (A.starvedShare >= 0.2) li.push([B('Short of processor time'), `: about ${f0(A.starvedShare * 100)}% of its own code's time went to waiting for the processor. Another program, a thin VPS, or swapping.`]);
   if (A.tot.occ > 0 && A.tot.out / A.tot.occ >= 0.05) li.push([B('Its own output is expensive'), `: ${f0(A.tot.out / A.tot.occ * 100)}% of the busy time` +
     (A.info && A.info.debug != null ? ` (DebugLevel ${A.info.debug})` : '') + '. Set DebugLevel to 0 in hlstats.conf.']);
   if (A.tot.occ > 0 && A.tot.lookup / A.tot.occ >= 0.05) li.push([B('Lookups are expensive'), `: ${f0(A.tot.lookup / A.tot.occ * 100)}% of the busy time (GeoIP, DNS, server queries).`]);
+  if (A.tot.occ > 0 && A.tot.plugins / A.tot.occ >= 0.1 && A.plugs.length) {
+    const p = A.plugs.reduce((x, y) => y.code > x.code ? y : x);
+    li.push([B(`The plugins' code takes ${f0(A.tot.plugins / A.tot.occ * 100)}% of the busy time`), ': the heaviest is ', el('code', null, p.k),
+             `, ${ms(p.code)} of code in ${plural(p.n, 'call')}.`]);
+  }
   if (A.starts.length) li.push([B(`Started ${A.starts.length === 1 ? 'once' : f0(A.starts.length) + ' times'}`), ' in this period' +
     (A.killed ? `, ${A.killed === A.starts.length ? (A.killed === 1 ? '' : 'each time ') + 'after a run' : f0(A.killed) + ' of them after a run'} that did not stop normally (ended by force, or crashed).` : '.')]);
   box.className = 'panel verdict s-' + A.status;
@@ -971,7 +1012,7 @@ function bucketize(rows, nb) {
   const n = rows.length, k = Math.max(1, Math.ceil(n / nb)), out = [];
   for (let i0 = 0; i0 < n; i0 += k) {
     const i1 = Math.min(n, i0 + k) - 1, b = { i0, i1, k: i1 - i0 + 1, a: rows[i0], z: rows[i1], lines: 0, dt: 0, cpu: 0, cpuDt: 0, start: false,
-                                              load: null, pl: null, busy: null, db: null, sel: null, selMs: 0, rc: null, pause: null };
+                                              load: null, pl: null, busy: null, db: null, sel: null, selMs: 0, rc: null, pause: null, plg: null };
     for (let i = i0; i <= i1; i++) {
       const r = rows[i];
       b.lines += r.lines; b.dt += r.dt;
@@ -981,6 +1022,7 @@ function bucketize(rows, nb) {
       if (r.pl != null && (!b.pl || r.pl > b.pl.pl)) b.pl = r;
       if (!b.busy || r.occ > b.busy.occ) b.busy = r;
       if (!b.db || r.db > b.db.db) b.db = r;
+      if (!b.plg || r.plugins > b.plg.plugins) b.plg = r;
       if (SEL) { const s = selMs(r); if (s > b.selMs || (s > 0 && !b.sel)) { b.sel = r; b.selMs = s; } }
       if (!b.rc || r.rcon + r.sent > b.rc.rcon + b.rc.sent) b.rc = r;
       if (!b.pause || r.stallMs > b.pause.stallMs) b.pause = r;
@@ -1217,6 +1259,10 @@ function tipFor(id, b) {
     if (r.lines) kids.push(tipRow('Per line', f2(r.occ / r.lines) + ' ms'));
     if (b.cpuDt) kids.push(tipRow('Processor, step average', pct(b.cpu / b.cpuDt / 10) + '% of a core'));
     kids.push(tipRow('Longest pause', ms(r.stallMs)));
+    if (r.plugins >= 0.5 && r.plugs.length) {
+      kids.push(el('div', { class: 'h' }, 'Heaviest plugin calls (with what they waited for)'));
+      for (const p of r.plugs.slice(0, 5)) kids.push(el('div', { class: 'r' }, el('span', { class: 'k' }, p.k), el('b', null, (p.n > 1 ? `${f0(p.n)}× ` : '') + ms(p.ms))));
+    }
   } else if (id === 'db') {
     const r = SEL && b.sel ? b.sel : b.db; head(r);
     kids.push(tipRow('Database', `${ms(r.db)} · ${plural(r.dbCalls, 'statement')}`, 'var(--s2)'));
@@ -1234,11 +1280,15 @@ function tipFor(id, b) {
   } else if (id === 'pause') {
     const r = b.pause; head(r);
     kids.push(tipRow('Longest pause', ms(r.stallMs), r.frozen ? 'var(--crit)' : r.hiccup ? 'var(--warn)' : 'var(--de)'));
-    if (r.hiccup) kids.push(el('div', { class: 't2' }, 'Spent ' + CAUSE[freezeCause(r)] + '. Every server\'s lines waited.'));
+    if (r.hiccup) {
+      const cause = freezeCause(r), plug = cause === 'plugins' && r.plugs.length ? r.plugs.reduce((x, y) => y.code / y.n > x.code / x.n ? y : x) : null;
+      kids.push(el('div', { class: 't2' }, 'Spent ' + CAUSE[cause] + (plug ? ` (${plug.k})` : '') + '. Every server\'s lines waited.'));
+    }
     kids.push(tipRow('Busy', ms(r.occ)));
     if (r.rconCalls) kids.push(tipRow('RCON, waiting', `${ms(r.rcon)} · ${plural(r.rconCalls, 'command')}`, 'var(--s3)'));
     if (r.sent >= 1) kids.push(tipRow('RCON, sending', ms(r.sent), 'var(--s4)'));
     if (r.db >= 1) kids.push(tipRow('Database', ms(r.db), 'var(--s2)'));
+    if (r.plugins >= 1) kids.push(tipRow('Plugins, their code', ms(r.plugins), 'var(--s6)'));
   }
   return kids;
 }
@@ -1291,10 +1341,11 @@ addEventListener('pointerup', () => {
 
 function renderTable() {
   const BK = VIEW.BK, many = VIEW.k > 1;
-  const head = ['Time', 'Lines/s', ...(many ? ['Highest lines/s'] : []), 'Players', 'Busy ms', 'Database ms', 'RCON ms', 'Longest pause ms'];
+  const plugins = LAST && LAST.hasPlugins;
+  const head = ['Time', 'Lines/s', ...(many ? ['Highest lines/s'] : []), 'Players', 'Busy ms', 'Database ms', 'RCON ms', ...(plugins ? ['Plugins ms'] : []), 'Longest pause ms'];
   const n = v => el('td', { class: 'n' }, v);
   const body = BK.map(b => el('tr', null, el('td', null, when(b.a) + (b.z !== b.a ? ' – ' + b.z.time : '')), n(small(b.rate)), many ? n(small(b.load.rate)) : null,
-    n(b.pl ? f0(b.pl.pl) : ''), n(f0(b.busy.occ)), n(f0(b.db.db)), n(f0(b.rc.rcon + b.rc.sent)), n(f0(b.pause.stallMs))));
+    n(b.pl ? f0(b.pl.pl) : ''), n(f0(b.busy.occ)), n(f0(b.db.db)), n(f0(b.rc.rcon + b.rc.sent)), plugins ? n(f0(b.plg.plugins)) : null, n(f0(b.pause.stallMs))));
   $('#tvt').replaceChildren(el('table', null, el('thead', null, el('tr', null, head.map((t, i) => el('th', i ? { class: 'n' } : null, t)))), el('tbody', null, body)));
 }
 $('#tv').addEventListener('toggle', () => { if ($('#tv').open && VIEW) renderTable(); });
@@ -1307,13 +1358,14 @@ function renderBudget(A, zoomed) {
   $('#budsub').textContent = `Added up over ${zoomed ? 'the period chosen above' : 'the whole log'}.`;
   const parts = [
     ['p-perl', 'Perl code', t.perl + t.recv, null, null, t.recv > 0 ? `${dur(t.perl / 1000)} timed, ≈${dur(t.recv / 1000)} receiving the lines` : 'handling the lines, timers'],
+    ['p-plug', 'Plugins', t.plugins, A.calls.plugins, 'call', 'their own code; the database and RCON they wait for are in those rows'],
     ['p-db', 'Database', t.db, A.calls.db, 'statement'],
     ['p-rcon', 'RCON, waiting for answers', t.rcon, A.calls.rcon, 'command'],
     ['p-sent', 'RCON, sending', t.sent, A.calls.sent, 'message'],
     ['p-other', 'Lookups & output', t.lookup + t.out, A.calls.lookup + A.calls.out, 'call'],
     ['p-held', 'Held up, not timed', t.unacc, null, null, 'pauses nothing timed explains'],
-  ].filter(p => p[2] >= 0.5);
-  if (!parts.length) { $('#bud').replaceChildren(el('p', { class: 'empty' }, 'The daemon did nothing in this period.')); return; }
+  ].filter(p => p[2] >= 0.5 || p[0] === 'p-rcon' || p[0] === 'p-sent');   // (RCON always: its count says how much is sent)
+  if (!parts.some(p => p[2] >= 0.5)) { $('#bud').replaceChildren(el('p', { class: 'empty' }, 'The daemon did nothing in this period.')); return; }
   const tv = v => v >= 10000 ? dur(v / 1000) : ms(v);
   $('#bud').replaceChildren(
     el('div', { class: 'bighead' }, `Busy ${dur(busy / 1000)}`, el('span', null, ` · ${pct(busy / wall / 10)}% of the ${dur(wall)}`)),
@@ -1323,7 +1375,7 @@ function renderBudget(A, zoomed) {
       el('tbody', null,
         parts.map(([cls, name, v, n, w, hint]) => el('tr', null,
           el('td', null, el('i', { class: 'sw', style: `background:${PCOLOR[cls]}` }), name, hint ? el('div', { style: 'color:var(--ink2);font-size:11.5px;margin-left:17px' }, hint) : null),
-          el('td', { class: 'n' }, tv(v)), el('td', { class: 'n' }, pct(v / busy * 100) + '%'),
+          el('td', { class: 'n' }, tv(v)), el('td', { class: 'n' }, (busy > 0 ? pct(v / busy * 100) : '0') + '%'),
           el('td', { class: 'n' }, n ? f0(n) : (cls === 'p-perl' && A.lines ? f0(A.lines) : '')),
           el('td', { class: 'n' }, n ? ms(v / n) : (cls === 'p-perl' && A.lines ? f2(v / A.lines) + ' ms' : '')))),
         A.hasCpu ? el('tr', { class: 'foot' }, el('td', null, 'Processor time of the whole daemon'), el('td', { class: 'n' }, tv(t.cpu)),
@@ -1401,7 +1453,35 @@ STM.addEventListener('click', e => {
 });
 STM.addEventListener('keydown', e => { const tr = e.target.closest && e.target.closest('tr.pick'); if (tr && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); pickStmt(tr); } });
 
-const KIND = { freeze: ['c', '✕', 'Freeze'], hiccup: ['w', '!', 'Pause'], start: ['', '↻', 'Start'], slowq: ['w', '!', 'Slow query'], slowrcon: ['w', '!', 'Slow RCON'] };
+function renderPlugins(A) {
+  const all = A.plugs, list = PLG_ALL ? all : all.slice(0, 30), host = $('#plg');
+  if (!list.length) {
+    const ever = ALL.some(r => r.pluginCalls || r.plugs.length);
+    host.replaceChildren(el('p', { class: 'empty' }, ever ? 'No plugin calls in this period.'
+      : 'This log has no plugin times: no plugin is loaded, or an older profiler wrote it.'));
+    return;
+  }
+  // (a hook can take a few hundredths of a millisecond)
+  const top = list[0].ms || 1, num = v => v > 0 && v < 0.1 ? f2(v) : v < 10 ? f1(v) : f0(v), tv = v => v >= 10000 ? dur(v / 1000) : num(v) + ' ms';
+  const kids = [el('table', null,
+    el('thead', null, el('tr', null, el('th', null, 'Plugin call'), el('th', { class: 'n' }, 'Calls'),
+      el('th', { class: 'n', title: 'All the calls took, with the database and RCON they waited for' }, 'Time'),
+      el('th', { class: 'n', title: 'Their own code alone: the Plugins part of the busy time' }, 'Code'),
+      el('th', { class: 'n' }, 'Average'), el('th', { class: 'n', title: 'The longest average of an interval' }, 'Worst'),
+      el('th', { class: 'n', title: 'The usual time between two intervals that list it; ~ when irregular' }, 'Every'), el('th', { style: 'width:18%' }, 'Share of busy time'))),
+    el('tbody', null, list.map(p => el('tr', null,
+      el('td', { class: 'k' }, p.k, p.code / p.n >= 100 ? el('span', { class: 'tag' }, 'slow') : null),
+      el('td', { class: 'n' }, f0(p.n)), el('td', { class: 'n' }, tv(p.ms)), el('td', { class: 'n' }, tv(p.code)), el('td', { class: 'n' }, num(p.ms / p.n) + ' ms'),
+      el('td', { class: 'n' }, num(p.worst) + ' ms'), el('td', { class: 'n' }, p.cadence ? (p.cadence.regular ? '' : '~') + every(p.cadence.every) : '–'),
+      el('td', null, el('div', { class: 'meter plug', style: `width:${Math.max(1, p.ms / top * 100).toFixed(1)}%` }),
+        el('span', { style: 'color:var(--ink2);font-size:11.5px' }, (A.tot.occ ? pct(Math.min(100, p.ms / A.tot.occ * 100)) : 0) + '%'))))))];
+  if (all.length > 30) kids.push(el('button', { type: 'button', class: 'more', id: 'plgmore' }, PLG_ALL ? 'Show the 30 heaviest' : `Show all ${all.length}`));
+  host.replaceChildren(...kids);
+}
+$('#plg').addEventListener('click', e => { if (e.target.id === 'plgmore') { PLG_ALL = !PLG_ALL; renderPlugins(LAST); } });
+
+const KIND = { freeze: ['c', '✕', 'Freeze'], hiccup: ['w', '!', 'Pause'], start: ['', '↻', 'Start'], slowq: ['w', '!', 'Slow query'], slowrcon: ['w', '!', 'Slow RCON'],
+               slowplug: ['w', '!', 'Slow plugin'] };
 function detailOf(e) {
   const r = e.r, out = [];
   if (e.cause) {
@@ -1409,6 +1489,7 @@ function detailOf(e) {
     if (e.cause === 'rcon') d += `: ${ms(r.rcon)} for ${plural(r.rconCalls, 'command')}` + (r.rcon >= RCON_WAIT_MS * 0.95 ? ', and one got no answer (RCON gives up after 2 s)' : '');
     else if (e.cause === 'connect') d += `: ${ms(r.sent)} for ${plural(r.sentCalls, 'message')}. The first message to a server waits for its connection, 2 s at most`;
     else if (e.cause === 'db' && e.slowest) d += ': ' + e.slowest.k;
+    else if (e.cause === 'plugins' && e.slowPlug) d += ': ' + e.slowPlug.k;
     out.push(d + '.');
   }
   for (const w of e.what) if (!/^Stopped /.test(w)) out.push(w + (/\.$/.test(w) ? '' : '.'));
@@ -1416,7 +1497,7 @@ function detailOf(e) {
 }
 function renderEvents(A) {
   const host = $('#ev');
-  if (!A.events.length) { host.replaceChildren(el('p', { class: 'empty' }, 'Nothing in this period: no pause of 250 ms or more, no slow query or game server, no restart.')); return; }
+  if (!A.events.length) { host.replaceChildren(el('p', { class: 'empty' }, 'Nothing in this period: no pause of 250 ms or more, no slow query, plugin or game server, no restart.')); return; }
   const ev = A.events.slice(0, 200);
   const rows = ev.map(e => {
     const r = e.r, [cls, icon, name] = KIND[e.kind] || KIND.slowq;

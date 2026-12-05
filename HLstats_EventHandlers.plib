@@ -382,6 +382,7 @@ sub doEvent_Connect
     {
 
         $ipAddr = $player->{address} unless $ipAddr;
+        HLZ::fire('player_connect', player => $player, address => $ipAddr);
 
         if ($player->{is_bot} == 1)
         {
@@ -447,6 +448,7 @@ sub doEvent_EnterGame
     
     if ($player)
     {
+        HLZ::fire('player_enter', player => $player);
         if ($g_mode eq "Normal" && $isbot == 0 && ($player->{userid} > 0 || $g_servers{$s_addr}->{play_game} == CS2()))
         {
 
@@ -616,7 +618,7 @@ sub doEvent_Disconnect
                         $desc = "VAC BANNED PLAYER [".$playerUniqueId.", ".$lastName."] ALREADY HIDDEN: ";
                     }
                 }
-            } elsif ($ev_properties eq "(reason \"Kicked by Console :  You have been banned, visit www.steambans.com for information.\")") {
+            } elsif ($ev_properties eq "(reason \"Kicked by Console :  You have been banned, go elsewhere.\")") {
                 $desc = "(IGNORED) STEAMBANS BANNED PLAYER [".$playerUniqueId."]: ";
                 my $playerid = getPlayerId($playerUniqueId);
                 if ($playerid) {
@@ -736,11 +738,12 @@ sub doEvent_Suicide
     my $player = lookupPlayer($s_addr, $playerId, $playerUniqueId);
     my $playerstr = getPlayerInfoString($player, $playerId);
 
+    HLZ::fire('suicide', player => $player, weapon => $weapon, properties => \%properties) if $player;
     $player->set("is_dead", "1");
     
-    if ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers})
+    if (my $off = rankingOff())
     {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+        $desc = "(IGNORED) $off: ";
     }
     elsif (checkBonusRound())
     {
@@ -799,6 +802,7 @@ sub doEvent_Suicide
             $player->increment("skill", $suicide_penalty);
             $player->increment("session_suicides");
             $player->increment("session_skill", $suicide_penalty);
+            HLZ::fire('suicide_counted', player => $player, weapon => $weapon, points => $suicide_penalty);
             $player->increment("map_suicides");
             $g_servers{$s_addr}->increment("suicides");
             $g_servers{$s_addr}->increment("total_suicides");
@@ -825,9 +829,11 @@ sub doEvent_TeamSelection
     
     if ($player)
     {
+        HLZ::fire('player_team', player => $player, team => $team);
         if ($player->{is_bot} == 1)
         {
             $player->set("team", $team);
+            $g_servers{$s_addr}->updateOpposition();
             $desc = "(IGNORED) BOT: ";
         } else {
             $old_team = $player->{team};
@@ -871,6 +877,7 @@ sub doEvent_RoleSelection
     
     if ($player)
     {
+        HLZ::fire('player_role', player => $player, role => $role);
         if ($player->{is_bot} == 1)
         {
             $player->set("role", $role);
@@ -912,6 +919,7 @@ sub doEvent_ChangeName
     
     if ($player)
     {
+        HLZ::fire('player_name', player => $player, name => $newname);
         if ($player->{is_bot} == 1)
         {
             $player->updateDB();
@@ -948,421 +956,484 @@ sub doEvent_ChangeName
 #
 # E008. Frag
 #
+# "killer" killed "victim" with "weapon". What doEvent_Frag does with it, in this order:
+#   1. The plugins are told (the hook kill): one of them can say what the kill is worth to the players.
+#   2. A kill that is not counted is told to the two players with 0 points and the reason, and nothing is counted.
+#   3. A kill that is counted is a team kill (the killer loses points) or a kill (points go from the victim to the
+#      killer).
+#
 
 sub doEvent_Frag
 {
-    my ($coords, $k_name, $k_skill, $rcmd, $v_name, $v_skill);
-    $rcmd = $g_servers{$s_addr}->{broadcasting_command};
-
     my ($killerId, $killerUniqueId, $victimId, $victimUniqueId, $weapon, $headshot, $x, $y, $z, $vx, $vy, $vz, %properties) = @_;
+    my $server = $g_servers{$s_addr};
 
-    # if killer coords were on kill line, use them
-    if (defined($properties{attacker_position})) {
-        $coords = $properties{attacker_position};
-        ($x,$y,$z) = split(/ /,$coords);
-    } elsif (defined($properties{killerpos})) { #pvkii
-        $coords = $properties{killerpos};
-        ($x,$y,$z) = split(/ /,$coords);
-    } elsif ($g_servers{$s_addr}->{nextkillx}) {
-    # else use coords stored from plugin if available
-        $x = $g_servers{$s_addr}->{nextkillx};
-        $y = $g_servers{$s_addr}->{nextkilly};
-        $z = $g_servers{$s_addr}->{nextkillz};
-    }
-    # reset last kill coords
-    $g_servers{$s_addr}->{nextkillx} = "";
-    $g_servers{$s_addr}->{nextkilly} = "";
-    $g_servers{$s_addr}->{nextkillz} = "";
-    
-        # if killer coords were on kill line, use them
-    if (defined($properties{victim_position})) {
-        $coords = $properties{victim_position};
-        ($vx,$vy,$vz) = split(/ /,$coords);
-    } elsif (defined($properties{victimpos})) { #pvkii
-        $coords = $properties{victimpos};
-        ($vx,$vy,$vz) = split(/ /,$coords);
-    } elsif ($g_servers{$s_addr}->{nextkillvicx}) {
-    # else use coords stored from plugin if available
-        $vx = $g_servers{$s_addr}->{nextkillvicx};
-        $vy = $g_servers{$s_addr}->{nextkillvicy};
-        $vz = $g_servers{$s_addr}->{nextkillvicz};
-    }
-    # reset last kill coords
-    $g_servers{$s_addr}->{nextkillvicx} = "";
-    $g_servers{$s_addr}->{nextkillvicy} = "";
-    $g_servers{$s_addr}->{nextkillzvic} = "";
+    # Where the killer and the victim were (pvkii has its own names for them)
+    ($x, $y, $z)    = fragPosition("nextkill",    $properties{attacker_position} // $properties{killerpos}, $x, $y, $z);
+    ($vx, $vy, $vz) = fragPosition("nextkillvic", $properties{victim_position}   // $properties{victimpos}, $vx, $vy, $vz);
 
-    # determine if kill was fake
-    # currently only applicable to TF2's "Dead Ringer"
+    # A kill that is none, currently only TF2's "Dead Ringer": the killer is told as for a real one, nothing is counted
     my $isfake = (defined($properties{customkill}) && $properties{customkill} eq "feign_death")?1:0;
-    
+
     my $desc="";
     my $killer = lookupPlayer($s_addr, $killerId, $killerUniqueId);
     my $victim = lookupPlayer($s_addr, $victimId, $victimUniqueId);
     my $killerstr = getPlayerInfoString($killer, $killerId);
     my $victimstr = getPlayerInfoString($victim, $victimId);
-    my $headshotFromAction = 0;
 
-    if ( ( ( $g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers} ) ||
-          ( $g_servers{$s_addr}->{ignore_bots} == 1 && ($killer->{is_bot} == 1 || $victim->{is_bot} == 1)) ) &&
-            $g_servers{$s_addr}->{broadcasting_events} == 1 && !checkBonusRound() && !sameTeam($killer->{team}, $victim->{team}) ) {
+    HLZ::fire('kill', killer => $killer, victim => $victim, weapon => $weapon, headshot => $headshot ? 1 : 0,
+        properties => \%properties) if $killer && $victim;
+    # What a plugin says this kill is worth to the players (HLZ::kill_points): its own points for a kill that is
+    # not counted, or a name for the points of one that is. Or the kill in a score of its own (HLZ::kill_score):
+    # the players read that score, whether the kill is counted or not. Nothing without a plugin that says so.
+    my ($plugin_points, $plugin_name, $plugin_victim, $plugin_mine, $plugin_theirs) = HLZ::kill_told();
+    my $scored = defined $plugin_mine ? 1 : 0;
+    # ... and what plugins add to the line of a kill that is counted (HLZ::kill_note)
+    my $plugin_note = HLZ::kill_noted();
 
-            my $k_name = getColor($killer->{name},$killer->{team});
-            my $v_name = getColor($victim->{name},$victim->{team});
-            my $k_userid  = $g_servers{$s_addr}->format_userid($killer->{"userid"});
-            my $v_userid  = $g_servers{$s_addr}->format_userid($victim->{"userid"});
-            my $colorparam = $g_servers{$s_addr}->{format_color};
-            my $hs = $headshot ? " (headshot)" : "";
-            my $msg = sprintf("%s (%s) got 0 points for killing %s (%s)%s",$k_name,number_format($killer->{"skill"}),$v_name,number_format($victim->{"skill"}),$hs);
-            my @rcmds;
-            if (($killer->{is_bot} == 0) && ($killer->{"display_events"} == 1) && ($killer->{playerid} > 0)) {
-                push(@rcmds, sprintf("%s %s%s %s",$rcmd,$k_userid,$colorparam,$g_servers{$s_addr}->quoteparam($msg)));
-            }  
-            if (($victim->{is_bot} == 0) && ($victim->{"display_events"} == 1) && $isfake == 0) {
-                push(@rcmds, sprintf("%s %s%s %s",$rcmd,$v_userid,$colorparam,$g_servers{$s_addr}->quoteparam($msg)));
-            }
-            if (@rcmds) {
-                $g_servers{$s_addr}->dorcon_multi(@rcmds);
-            }
-
+    # Why the kill is not counted, when it is not: the server (a plugin has its ranking off, it has too few players,
+    # its round is over, its players have only bots against them), then the two players
+    my $ignored = rankingOff();
+    $ignored = "BonusRound" if (!$ignored || $ignored eq "NOOPPONENT") && checkBonusRound();
+    if (!$killer || !$victim) {
+        $ignored ||= "NOPLAYERINFO";
+    } elsif (!$ignored && $server->{ignore_bots} == 1 && ($killer->{is_bot} == 1 || $victim->{is_bot} == 1)) {
+        $ignored = "BOT";
     }
 
-    if ( $g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers} ) {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
-    } elsif (checkBonusRound()) {
-        $desc = "(IGNORED) BonusRound: ";
-    } elsif ($killer && $victim) {
-        if (($g_servers{$s_addr}->{ignore_bots} == 1) && (($killer->{is_bot} == 1) || ($victim->{is_bot} == 1))) {
-            $desc = "(IGNORED) BOT: ";
-        } else {
-            # weapon fixes
-            if ($weapon eq "") {
-                if ($killer->{role}) {
-                    $weapon = $killer->{role};
-                } else {
-                    $weapon = "world";
-                }
-            } elsif ($g_servers{$s_addr}->{play_game} == ZPS()) {
-                # strip off the 2 at the end of some weapon names in FoF so weapon is right hand is counted the same as same weapon in the left hand
-                if ($weapon eq "broom") {
-                    $weapon = "crowbar";
-                }
-            } elsif ($g_servers{$s_addr}->{play_game} == FF()) {
-                if ($weapon eq "BOOM_HEADSHOT") {
-                    $weapon = "weapon_sniperrifle";
-                    $headshot = 1;
-                } elsif ($weapon eq "grenade_napalmlet") {
-                    $weapon = "grenade_napalm";
-                }
-            } elsif ($g_servers{$s_addr}->{play_game} == TFC() && $weapon eq "headshot") {
-                $weapon = "sniperrifle";
-                $headshot = 1;
-            } elsif ($g_servers{$s_addr}->{play_game} == FOF()) {
-                # strip off the 2 at the end of some weapon names in FoF so weapon is right hand is counted the same as same weapon in the left hand
-                $weapon =~ s/2$//;
-                if ($weapon eq "bow") {
-                    $weapon = "arrow";
-                }
-            } elsif ($g_servers{$s_addr}->{play_game} == PVKII()) {
-                if (defined($properties{killerclass})) {
-                    my $krole = $properties{killerclass};
-                    if ($krole && $krole ne $killer->{role})
-                    {
-                        doEvent_RoleSelection(
-                            $killer->{"userid"},
-                            $killer->{"uniqueid"},
-                            $krole
-                        );
-                    }
-                } 
-                if (defined($properties{victimclass})) {
-                    my $vrole = $properties{victimclass};
-                    if ($vrole && $vrole ne $victim->{role})
-                    {
-                        doEvent_RoleSelection(
-                            $victim->{"userid"},
-                            $victim->{"uniqueid"},
-                            $vrole
-                        );
-                    }
-                }
-            } elsif ($g_servers{$s_addr}->{play_game} == TF()) {
-                # Change weapon code for player_penetration to machina and log an action
-                if ($weapon eq "player_penetration") {
-                    $weapon = "machina";
-                    doEvent_PlayerAction(
-                        $killer->{userid},
-                        $killer->{uniqueid},
-                        "player_penetration",
-                        $x,
-                        $y,
-                        $z
-                    );
-                }
-            }
-            
-            # if plugin marked next kill as headshot for this player, headshot
-            if ($g_servers{$s_addr}->{nextkillheadshot} == $killer->{playerid}) {
-                $headshot = 1;
-                $headshotFromAction = 1;
-            }
-            # reset nextkillheadshot flag at end of sub
-            
-            my $was_tk = sameTeam($killer->{team}, $victim->{team});
-
-            # This is a fix for TF2 - they report player death after reporting team switch
-            # I don't know how soon after a team switch in other games that you can actually attempt to kill someone
-            if((($was_tk == 1) && ($victim->{last_team_change}+2 > $ev_remotetime)) && ($g_servers{$s_addr}->{play_game} == TF())) {
-                $desc = "NOT A TEAM KILL - RECENT TEAM SWITCH";
-                $was_tk=0;
-            }
-            if (($was_tk==0) || ($g_servers{$s_addr}->{game_type} == 1)) {
-                # Frag
-                if($isfake == 0) {
-                    #kill streak code by octo
-                    
-                    $killer->{"kills_per_life"}+=1;
-                    $victim->{"deaths_in_a_row"}+=1;    
-                    if ($victim->{"deaths_in_a_row"} > $victim->{"death_streak"}) {
-                        $victim->set("death_streak", $victim->{"deaths_in_a_row"});
-                    }
-
-                    # we don't need to update the killer's death_streak since it was done when he is a victim    
-                    $killer->{"deaths_in_a_row"} = 0;
-                    
-                    endKillStreak($victim);
-
-                    recordEvent(
-                        "Frags", 0,
-                        $killer->{playerid},
-                        $victim->{playerid},
-                        $weapon,
-                        $headshot,
-                        $killer->{role},
-                        $victim->{role},
-                        $x,
-                        $y,
-                        $z,
-                        $vx,
-                        $vy,
-                        $vz
-                    );
-
-                    if ($killer->{role}) {
-                        counter_add('role', $g_servers{$s_addr}->{game}, $killer->{role}, 1, 0, 0);
-                    }
-
-                    if ($victim->{role}) {
-                        counter_add('role', $g_servers{$s_addr}->{game}, $victim->{role}, 0, 1, 0);
-                    }
-
-                    $killer->increment("total_kills");
-                } else {
-                    $desc = "FEIGN DEATH: ";
-                }
-                
-                my $killerskill = $killer->{skill};
-                my $victimskill = $victim->{skill};
-                
-                if ($g_servers{$s_addr}->{play_game} == L4D())
-                {
-                    $killerskill = &calcL4DSkill(
-                        $killer->{skill}, 
-                        $weapon, 
-                        $g_servers{$s_addr}->{difficulty}
-                    );
-                }
-                else
-                {
-                    ($killerskill, $victimskill) = &calcSkill(
-                        $g_servers{$s_addr}->{"skill_mode"},
-                        $killer->{"skill"}, $killer->{"total_kills"},
-                        $victim->{"skill"}, $victim->{"total_kills"},
-                        $weapon,
-                        $killer->{team}
-                    );
-                }
-                
-                $k_name    = getColor($killer->{name},$killer->{team});
-                $k_skill   = $killerskill - $killer->{skill};
-                $v_name    = getColor($victim->{name},$victim->{team});
-                $v_skill   = $victimskill - $victim->{skill};
-                
-                if ($g_servers{$s_addr}->{broadcasting_events} == 1) {
-                    my $killer_add_text = "";
-                    if ($killer->{"total_kills"} < $g_player_minkills) {
-                        $killer_add_text = " [".$killer->{"total_kills"}."/".$g_player_minkills."]";
-                    }
-                    my $victim_add_text = "";
-                    if ($victim->{"total_kills"} < $g_player_minkills) {
-                        $victim_add_text = " [".$victim->{"total_kills"}."/".$g_player_minkills."]";
-                    }
-                    my $v_skill_text = "";
-                    if ($k_skill != ((-1) * $v_skill) && $v_skill) {
-                        $v_skill_text = " [".$v_skill."]";
-                    }
-                    my $k_userid  = $g_servers{$s_addr}->format_userid($killer->{"userid"});
-                    my $v_userid  = $g_servers{$s_addr}->format_userid($victim->{"userid"});
-                    my $colorparam = $g_servers{$s_addr}->{format_color};
-
-                    my $msg = sprintf("%s (%s)%s got %s points%s for killing %s (%s)%s",$k_name,number_format($killerskill),$killer_add_text,$k_skill,$v_skill_text,$v_name,number_format($victimskill),$victim_add_text);
-
-                    my @rcmds;
-                    if (($killer->{is_bot} == 0) && ($killer->{"display_events"} == 1)) {
-                        my $cmd_str = sprintf("%s %s%s %s",$rcmd,$k_userid,$colorparam,$g_servers{$s_addr}->quoteparam($msg));
-                        push(@rcmds, $cmd_str);
-                        if (($g_player_minkills > 20) && (($killer->{"total_kills"} < ($g_player_minkills / 4)) || (($killer->{"total_kills"} < $g_player_minkills) && (($killer->{"total_kills"} % 5) == 0)))) {
-                            my $cmd_str = sprintf("%s %s %s",$rcmd,$k_userid,$g_servers{$s_addr}->quoteparam("You need ".number_format($g_player_minkills-$killer->{"total_kills"})." kills to get regular points"));
-                            push(@rcmds, $cmd_str);
-                        }
-                    }  
-                    if (($victim->{is_bot} == 0) && ($victim->{"display_events"} == 1) && $isfake == 0) {
-                        push(@rcmds, sprintf("%s %s%s %s",$rcmd,$v_userid,$colorparam,$g_servers{$s_addr}->quoteparam($msg)));
-                    }
-                    if (@rcmds) {
-                        $g_servers{$s_addr}->dorcon_multi(@rcmds);
-                    }
-                }  
-                if($isfake == 0) {
-                    $killer->set("skill", $killerskill);
-                    $victim->set("skill", $victimskill);
-                    
-                    $killer->increment("session_skill", $k_skill);
-                    $killer->increment("kills");
-                    $killer->increment("session_kills");
-                    $killer->{session_weapons}{$weapon}{kills}++;    # the session's favorite weapon (get_fav_weapon)
-                    $g_servers{$s_addr}->increment("kills");
-                    $g_servers{$s_addr}->increment("total_kills");
-                    
-                    if ($headshot == 1) {
-                        $killer->increment("headshots");
-                        $killer->increment("session_headshots");
-                        $killer->{session_weapons}{$weapon}{headshots}++;
-                        $g_servers{$s_addr}->increment("headshots");
-                        $g_servers{$s_addr}->increment("total_headshots");
-                        
-                        if ($headshotFromAction == 0) {
-                            doEvent_PlayerAction(
-                                    $killer->{"userid"},
-                                    $killer->{"uniqueid"},
-                                    "headshot"
-                            );
-                        }
-                    }
-                    $victim->increment("deaths");
-                    $victim->increment("session_deaths");
-                    $victim->increment("session_skill", $v_skill);
-
-                    counter_add('weapon', $g_servers{$s_addr}->{game}, $weapon, 1, $headshot ? 1 : 0);
-                    counter_add('map', $g_servers{$s_addr}->{game}, $g_servers{$s_addr}->get_map(), 1, $headshot ? 1 : 0);
-                    
-                    if ($g_servers{$s_addr}->{play_game} == L4D()) {
-                        if ($victim->{team} eq "Infected" && $victim->{role} ne "infected" && $victim->{role}) {
-                                doEvent_PlayerAction(
-                                    $killer->{userid},
-                                    $killer->{uniqueid},
-                                    "killed_".lc($victim->{role}),
-                                    $x,
-                                    $y,
-                                    $z
-                                );
-                        } elsif ($victim->{team} eq "Survivor") {
-                                doEvent_PlayerPlayerAction(
-                                    $killer->{"userid"},
-                                    $killer->{"uniqueid"},
-                                    $victim->{"userid"},
-                                    $victim->{"uniqueid"},
-                                    "killed_survivor",
-                                    $x,
-                                    $y,
-                                    $z,
-                                    $vx,
-                                    $vy,
-                                    $vz
-                                );
-                        }
-                    }
-                }
-            } else {
-                if ($weapon eq "dod_bomb_target") {
-                    $desc = "IGNORED BOMBED TEAMKILL DODS ";
-                    return $desc . $killerstr . " killed " . $victimstr . " with \"".$weapon."\"";
-                }
-              
-                # Teamkill
-                recordEvent(
-                    "Teamkills", 0,
-                    $killer->{playerid},
-                    $victim->{playerid},
-                    $weapon,
-                    $x,
-                    $y,
-                    $z,
-                    $vx,
-                    $vy,
-                    $vz
-                );
-                
-                my $tk_penalty = (-1) * $g_servers{$s_addr}->{"tk_penalty"};
-
-                $killer->increment("skill", $tk_penalty);
-                $killer->increment("session_skill", $tk_penalty);
-                $killer->increment('teamkills');
-
-                $k_name = getColor($killer->{name},$killer->{team});
-                $k_skill = $killer->{skill};
-                
-                if ($g_servers{$s_addr}->{broadcasting_events} == 1) {
-                    my $k_userid  = $g_servers{$s_addr}->format_userid($killer->{userid});
-                    my $v_userid  = $g_servers{$s_addr}->format_userid($victim->{userid});
-                    my $colorparam = $g_servers{$s_addr}->{format_color};
-                    my $msg = sprintf("%s lost %s points (%s) for team-killing",$k_name,$tk_penalty,number_format($k_skill));
-                    
-                    my @rcmds;
-                    if (($killer->{is_bot} == 0) && ($killer->{display_events} == 1)) {
-                        my $cmd_str = sprintf("%s %s%s %s",$rcmd,$k_userid, $colorparam, $g_servers{$s_addr}->quoteparam($msg));
-                        push (@rcmds, $cmd_str);
-                    }
-                    if (($victim->{is_bot} == 0) && ($victim->{display_events} == 1)) {
-                        my $cmd_str = sprintf("%s %s%s %s",$rcmd,$v_userid, $colorparam, $g_servers{$s_addr}->quoteparam($msg));
-                        push (@rcmds, $cmd_str);
-                    }
-                    if (@rcmds) {
-                        $g_servers{$s_addr}->dorcon_multi(@rcmds);
-                    }
-                }
-
-                counter_add('weapon', $g_servers{$s_addr}->{game}, $weapon, 1, $headshot ? 1 : 0);
-                $desc = "TEAMKILL: ";
-            }
-        }
-        if($isfake == 0) {
-            $killer->increment("map_kills");
-            if ($headshot == 1) {
-                $killer->increment("map_headshots");
-            }
-            $killer->updateDB();
-            $victim->increment("map_deaths");
-            if ($weapon ne "zombie_claws_of_death") {
-                $victim->set("is_dead", "0");
-            }
-            if ($victim->{auto_type} eq "kill") {
-                doEvent_Chat("say",
-                    $victim->{"userid"},
-                    $victim->{"uniqueid"},
-                    $victim->{auto_command}
-                );
-                $victim->updateDB();
-            }
+    if ($ignored) {
+        $desc = "(IGNORED) $ignored: ";
+        if ($killer && $victim && $scored) {
+            fragScore($killer, $victim, $headshot, $isfake, $plugin_points, $plugin_name, $plugin_mine, $plugin_theirs, "");
+        } elsif ($killer && $victim) {
+            fragNotCounted($killer, $victim, $headshot, $isfake, $ignored, $plugin_points, $plugin_name, $plugin_victim);
         }
     } else {
-        $desc = "(IGNORED) NOPLAYERINFO: ";
+        ($weapon, $headshot) = fragWeapon($killer, $victim, $weapon, $headshot, $x, $y, $z, \%properties);
+
+        # The game server told of a headshot of this player just before (the action "headshot")
+        my $headshotFromAction = 0;
+        if ($server->{nextkillheadshot} == $killer->{playerid}) {
+            $headshot = 1;
+            $headshotFromAction = 1;
+        }
+
+        my $was_tk = sameTeam($killer->{team}, $victim->{team});
+        # This is a fix for TF2 - they report player death after reporting team switch
+        # I don't know how soon after a team switch in other games that you can actually attempt to kill someone
+        if((($was_tk == 1) && ($victim->{last_team_change}+2 > $ev_remotetime)) && ($server->{play_game} == TF())) {
+            $desc = "NOT A TEAM KILL - RECENT TEAM SWITCH";
+            $was_tk=0;
+        }
+
+        if (($was_tk==0) || ($server->{game_type} == 1)) {
+            $desc = "FEIGN DEATH: " if $isfake;
+            my $points_name = $scored ? undef : (defined $plugin_name && !defined $plugin_points) ? $plugin_name : "points";
+            fragKill($killer, $victim, $weapon, $headshot, $headshotFromAction, $isfake, $points_name, $plugin_note, $x, $y, $z, $vx, $vy, $vz);
+            fragScore($killer, $victim, $headshot, $isfake, $plugin_points, $plugin_name, $plugin_mine, $plugin_theirs, $plugin_note) if $scored;
+        } elsif ($weapon eq "dod_bomb_target") {
+            $desc = "IGNORED BOMBED TEAMKILL DODS ";
+            return $desc . $killerstr . " killed " . $victimstr . " with \"".$weapon."\"";
+        } else {
+            fragTeamkill($killer, $victim, $weapon, $headshot, $x, $y, $z, $vx, $vy, $vz);
+            $desc = "TEAMKILL: ";
+        }
     }
-    
+
+    # What is kept of a kill on this map, and for the victim. Also of a kill on a server that ignores bots, with a
+    # bot or with nobody but bots to play against; not of the others that are not counted.
+    if ($killer && $victim && $isfake == 0 && (!$ignored || $ignored eq "BOT" || $ignored eq "NOOPPONENT")) {
+        $killer->increment("map_kills");
+        if ($headshot == 1) {
+            $killer->increment("map_headshots");
+        }
+        $killer->updateDB();
+        $victim->increment("map_deaths");
+        if ($weapon ne "zombie_claws_of_death") {
+            $victim->set("is_dead", "0");
+        }
+        if ($victim->{auto_type} eq "kill") {
+            doEvent_Chat("say",
+                $victim->{"userid"},
+                $victim->{"uniqueid"},
+                $victim->{auto_command},
+                1
+            );
+            $victim->updateDB();
+        }
+    }
+
     # reset next kill headshot flag
-    $g_servers{$s_addr}->{nextkillheadshot} = 0;
+    $server->{nextkillheadshot} = 0;
 
     return $desc . $killerstr . " killed " . $victimstr . " with \"".$weapon."\"";
+}
+
+
+#
+# list fragPosition (string kept, string online, number x, number y, number z)
+#
+# Where a player was at a kill: as the kill line has it in its properties ("x y z"), or as the game server told it
+# just before (doEvent_Kill_Loc keeps it on the server: nextkillx..., nextkillvicx...), or x, y, z as they are. What
+# the game server told is for one kill.
+#
+
+sub fragPosition
+{
+    my ($kept, $online, @position) = @_;
+    my $server = $g_servers{$s_addr};
+    my @keys   = map { $kept . $_ } qw(x y z);
+
+    if (defined $online) {
+        @position = split(/ /, $online);
+    } elsif ($server->{$keys[0]}) {
+        @position = @$server{@keys};
+    }
+    @$server{@keys} = ("", "", "");
+    return @position[0 .. 2];
+}
+
+
+#
+# list fragLine (object player, string text)
+#
+# The console command that tells a player a line about a kill. None for a bot, or for a player who does not want
+# to read them (display_events).
+#
+
+sub fragLine
+{
+    my ($player, $text) = @_;
+    my $server = $g_servers{$s_addr};
+    return () unless $player->{is_bot} == 0 && $player->{display_events} == 1;
+    return sprintf("%s %s%s %s", $server->{broadcasting_command}, $server->format_userid($player->{userid}),
+        $server->{format_color}, $server->quoteparam($text));
+}
+
+
+#
+# void fragNotCounted (object killer, object victim, bool headshot, bool isfake, string why[, number points, string name, number victim_points])
+#
+# Tells the killer and the victim of a kill the daemon does not count: "got 0 points for killing", and why:
+#   (Ignored: needs 2 players)   the server has fewer players than its MinPlayers
+#   (Ignored: Round over)        the round is over, on a server that ignores what is done until the next one
+#   (Ignored: Bots)              one of the two is a bot, on a server that ignores them, or the players of such a
+#                                server have nobody but bots against them
+# A plugin says for itself why: no reason is told for a kill it gave its own points (HLZ::kill_points: "got 3
+# training points for killing"), or on a server it has the ranking off (HLZ::ranking_off). Not told: a kill
+# between two players of the same team.
+#
+
+sub fragNotCounted
+{
+    my ($killer, $victim, $headshot, $isfake, $why, $plugin_points, $plugin_name, $plugin_victim) = @_;
+    my $server = $g_servers{$s_addr};
+    return unless $server->{broadcasting_events} == 1 && !sameTeam($killer->{team}, $victim->{team});
+
+    my $got    = "0 points";
+    my $reason = "";
+    if (defined $plugin_points) {
+        $got = "$plugin_points $plugin_name";
+        # (what it did to the points of the victim, told as with a kill that counts)
+        $got .= " [$plugin_victim]" if $plugin_victim && $plugin_victim != -$plugin_points;
+    } elsif ($why eq "NOTMINPLAYERS") {
+        $reason = " (Ignored: needs $server->{minplayers} " . ($server->{minplayers} == 1 ? "player" : "players") . ")";
+    } elsif ($why eq "BonusRound") {
+        $reason = " (Ignored: Round over)";
+    } elsif ($why eq "BOT" || $why eq "NOOPPONENT") {
+        $reason = " (Ignored: Bots)";
+    }
+
+    my $msg = sprintf("%s (%s) got %s for killing %s (%s)%s%s",
+        getColor($killer->{name}, $killer->{team}), number_format($killer->{skill}), $got,
+        getColor($victim->{name}, $victim->{team}), number_format($victim->{skill}),
+        $headshot ? " (headshot)" : "", $reason);
+
+    my @rcmds;
+    push @rcmds, fragLine($killer, $msg) if $killer->{playerid} > 0;
+    push @rcmds, fragLine($victim, $msg) if $isfake == 0;
+    $server->dorcon_multi(@rcmds) if @rcmds;
+    return;
+}
+
+
+#
+# void fragScore (object killer, object victim, bool headshot, bool isfake, number points, string name, number killer_score, number victim_score, string note)
+#
+# Tells the killer and the victim of a kill in the score of a plugin (HLZ::kill_score): "Ann (23) got 1 match point
+# for killing Bob (2)", the two scores after the kill, then what plugins add to the line of a kill the daemon counts
+# (note: "ELO +12", or ""). The plugin knows the sides of its score: it does not give one to a kill of a team mate.
+#
+
+sub fragScore
+{
+    my ($killer, $victim, $headshot, $isfake, $points, $name, $mine, $theirs, $note) = @_;
+    my $server = $g_servers{$s_addr};
+    return unless $server->{broadcasting_events} == 1;
+
+    my $msg = sprintf("%s (%s) got %s %s for killing %s (%s)%s%s",
+        getColor($killer->{name}, $killer->{team}), number_format($mine), $points, $name,
+        getColor($victim->{name}, $victim->{team}), number_format($theirs),
+        $headshot ? " (headshot)" : "", (defined $note && length $note) ? " ($note)" : "");
+
+    my @rcmds;
+    push @rcmds, fragLine($killer, $msg) if $killer->{playerid} > 0;
+    push @rcmds, fragLine($victim, $msg) if $isfake == 0;
+    $server->dorcon_multi(@rcmds) if @rcmds;
+    return;
+}
+
+
+#
+# list fragWeapon (object killer, object victim, string weapon, bool headshot, number x, number y, number z, hashref properties)
+#
+# The weapon of a kill as the statistics know it, and whether it was a headshot: what some games write in the
+# place of the weapon is put right. Returns (weapon, headshot).
+#
+
+sub fragWeapon
+{
+    my ($killer, $victim, $weapon, $headshot, $x, $y, $z, $properties) = @_;
+    my $game = $g_servers{$s_addr}->{play_game};
+
+    if ($weapon eq "") {
+        $weapon = $killer->{role} ? $killer->{role} : "world";
+    } elsif ($game == ZPS()) {
+        if ($weapon eq "broom") {
+            $weapon = "crowbar";
+        }
+    } elsif ($game == FF()) {
+        if ($weapon eq "BOOM_HEADSHOT") {
+            $weapon = "weapon_sniperrifle";
+            $headshot = 1;
+        } elsif ($weapon eq "grenade_napalmlet") {
+            $weapon = "grenade_napalm";
+        }
+    } elsif ($game == TFC() && $weapon eq "headshot") {
+        $weapon = "sniperrifle";
+        $headshot = 1;
+    } elsif ($game == FOF()) {
+        # strip off the 2 at the end of some weapon names in FoF so weapon is right hand is counted the same as same weapon in the left hand
+        $weapon =~ s/2$//;
+        if ($weapon eq "bow") {
+            $weapon = "arrow";
+        }
+    } elsif ($game == PVKII()) {
+        # The kill line tells the class of each: a change of role, when it is not the one he had
+        my $krole = $properties->{killerclass};
+        if (defined($krole) && $krole && $krole ne $killer->{role}) {
+            doEvent_RoleSelection($killer->{"userid"}, $killer->{"uniqueid"}, $krole);
+        }
+        my $vrole = $properties->{victimclass};
+        if (defined($vrole) && $vrole && $vrole ne $victim->{role}) {
+            doEvent_RoleSelection($victim->{"userid"}, $victim->{"uniqueid"}, $vrole);
+        }
+    } elsif ($game == TF()) {
+        # Change weapon code for player_penetration to machina and log an action
+        if ($weapon eq "player_penetration") {
+            $weapon = "machina";
+            doEvent_PlayerAction($killer->{userid}, $killer->{uniqueid}, "player_penetration", $x, $y, $z);
+        }
+    }
+    return ($weapon, $headshot);
+}
+
+
+#
+# void fragKill (object killer, object victim, string weapon, bool headshot, bool headshotFromAction, bool isfake, string points_name, string note, list positions)
+#
+# A kill that counts: the two are told what it is worth, the victim's points go to the killer, and it is written in
+# their statistics, those of the server, the weapon and the map. A feigned death (isfake) is told to the killer, and
+# that is all. points_name: what the points are called in chat ("points", or the name a plugin gave them); undef
+# when a plugin tells the kill in a score of its own (fragScore). note: what plugins add to the line ("ELO +12"), or
+# "". positions: x, y, z of the killer, then of the victim.
+#
+
+sub fragKill
+{
+    my ($killer, $victim, $weapon, $headshot, $headshotFromAction, $isfake, $points_name, $note, @positions) = @_;
+    my $server = $g_servers{$s_addr};
+
+    if ($isfake == 0) {
+        #kill streak code by octo
+        $killer->{"kills_per_life"}+=1;
+        $victim->{"deaths_in_a_row"}+=1;
+        if ($victim->{"deaths_in_a_row"} > $victim->{"death_streak"}) {
+            $victim->set("death_streak", $victim->{"deaths_in_a_row"});
+        }
+        # we don't need to update the killer's death_streak since it was done when he is a victim
+        $killer->{"deaths_in_a_row"} = 0;
+
+        endKillStreak($victim);
+
+        recordEvent(
+            "Frags", 0,
+            $killer->{playerid},
+            $victim->{playerid},
+            $weapon,
+            $headshot,
+            $killer->{role},
+            $victim->{role},
+            @positions
+        );
+
+        if ($killer->{role}) {
+            counter_add('role', $server->{game}, $killer->{role}, 1, 0, 0);
+        }
+        if ($victim->{role}) {
+            counter_add('role', $server->{game}, $victim->{role}, 0, 1, 0);
+        }
+
+        $killer->increment("total_kills");
+    }
+
+    # What the kill is worth
+    my $killerskill = $killer->{skill};
+    my $victimskill = $victim->{skill};
+    if ($server->{play_game} == L4D()) {
+        $killerskill = &calcL4DSkill(
+            $killer->{skill},
+            $weapon,
+            $server->{difficulty}
+        );
+    } else {
+        ($killerskill, $victimskill) = &calcSkill(
+            $server->{"skill_mode"},
+            $killer->{"skill"}, $killer->{"total_kills"},
+            $victim->{"skill"}, $victim->{"total_kills"},
+            $weapon,
+            $killer->{team}
+        );
+    }
+    my $k_skill = $killerskill - $killer->{skill};
+    my $v_skill = $victimskill - $victim->{skill};
+
+    # The two are told: "Ann (1,005) got 5 points for killing Bob (995)", and what plugins add: "(ELO +12)"
+    if ($server->{broadcasting_events} == 1 && defined $points_name) {
+        # (a player who has not made MinKills yet reads how far he is)
+        my $killer_add_text = "";
+        if ($killer->{"total_kills"} < $g_player_minkills) {
+            $killer_add_text = " [".$killer->{"total_kills"}."/".$g_player_minkills."]";
+        }
+        my $victim_add_text = "";
+        if ($victim->{"total_kills"} < $g_player_minkills) {
+            $victim_add_text = " [".$victim->{"total_kills"}."/".$g_player_minkills."]";
+        }
+        # (what the victim lost, when it is not what the killer got)
+        my $v_skill_text = "";
+        if ($k_skill != ((-1) * $v_skill) && $v_skill) {
+            $v_skill_text = " [".$v_skill."]";
+        }
+        my $msg = sprintf("%s (%s)%s got %s %s%s for killing %s (%s)%s%s",
+            getColor($killer->{name}, $killer->{team}), number_format($killerskill), $killer_add_text,
+            $k_skill, $points_name, $v_skill_text,
+            getColor($victim->{name}, $victim->{team}), number_format($victimskill), $victim_add_text,
+            (defined $note && length $note) ? " ($note)" : "");
+
+        my @rcmds = fragLine($killer, $msg);
+        if (@rcmds && ($g_player_minkills > 20) && (($killer->{"total_kills"} < ($g_player_minkills / 4)) || (($killer->{"total_kills"} < $g_player_minkills) && (($killer->{"total_kills"} % 5) == 0)))) {
+            push(@rcmds, sprintf("%s %s %s", $server->{broadcasting_command}, $server->format_userid($killer->{"userid"}),
+                $server->quoteparam("You need ".number_format($g_player_minkills-$killer->{"total_kills"})." kills to get regular points")));
+        }
+        push(@rcmds, fragLine($victim, $msg)) if $isfake == 0;
+        $server->dorcon_multi(@rcmds) if @rcmds;
+    }
+    return if $isfake;
+
+    # It is counted
+    $killer->set("skill", $killerskill);
+    $victim->set("skill", $victimskill);
+
+    $killer->increment("session_skill", $k_skill);
+    $killer->increment("kills");
+    $killer->increment("session_kills");
+    $killer->{session_weapons}{$weapon}{kills}++;    # the session's favorite weapon (get_fav_weapon)
+    $server->increment("kills");
+    $server->increment("total_kills");
+
+    if ($headshot == 1) {
+        $killer->increment("headshots");
+        $killer->increment("session_headshots");
+        $killer->{session_weapons}{$weapon}{headshots}++;
+        $server->increment("headshots");
+        $server->increment("total_headshots");
+
+        # (the game server did not log the action itself)
+        if ($headshotFromAction == 0) {
+            doEvent_PlayerAction(
+                    $killer->{"userid"},
+                    $killer->{"uniqueid"},
+                    "headshot"
+            );
+        }
+    }
+    $victim->increment("deaths");
+    $victim->increment("session_deaths");
+    $victim->increment("session_skill", $v_skill);
+    HLZ::fire('kill_counted', killer => $killer, victim => $victim, weapon => $weapon,
+        headshot => $headshot ? 1 : 0, killer_points => $k_skill, victim_points => $v_skill);
+
+    counter_add('weapon', $server->{game}, $weapon, 1, $headshot ? 1 : 0);
+    counter_add('map', $server->{game}, $server->get_map(), 1, $headshot ? 1 : 0);
+
+    if ($server->{play_game} == L4D()) {
+        if ($victim->{team} eq "Infected" && $victim->{role} ne "infected" && $victim->{role}) {
+            doEvent_PlayerAction(
+                $killer->{userid},
+                $killer->{uniqueid},
+                "killed_".lc($victim->{role}),
+                @positions[0 .. 2]
+            );
+        } elsif ($victim->{team} eq "Survivor") {
+            doEvent_PlayerPlayerAction(
+                $killer->{"userid"},
+                $killer->{"uniqueid"},
+                $victim->{"userid"},
+                $victim->{"uniqueid"},
+                "killed_survivor",
+                @positions[0 .. 5]
+            );
+        }
+    }
+    return;
+}
+
+
+#
+# void fragTeamkill (object killer, object victim, string weapon, bool headshot, list positions)
+#
+# A team kill that counts: the killer loses the TKPenalty of the server, and the two are told.
+#
+
+sub fragTeamkill
+{
+    my ($killer, $victim, $weapon, $headshot, @positions) = @_;
+    my $server = $g_servers{$s_addr};
+
+    recordEvent(
+        "Teamkills", 0,
+        $killer->{playerid},
+        $victim->{playerid},
+        $weapon,
+        @positions
+    );
+
+    my $tk_penalty = (-1) * $server->{"tk_penalty"};
+
+    $killer->increment("skill", $tk_penalty);
+    $killer->increment("session_skill", $tk_penalty);
+    $killer->increment('teamkills');
+    HLZ::fire('teamkill_counted', killer => $killer, victim => $victim, weapon => $weapon, points => $tk_penalty);
+
+    if ($server->{broadcasting_events} == 1) {
+        my $msg = sprintf("%s lost %s points (%s) for team-killing", getColor($killer->{name}, $killer->{team}),
+            $tk_penalty, number_format($killer->{skill}));
+        my @rcmds = (fragLine($killer, $msg), fragLine($victim, $msg));
+        $server->dorcon_multi(@rcmds) if @rcmds;
+    }
+
+    counter_add('weapon', $server->{game}, $weapon, 1, $headshot ? 1 : 0);
+    return;
 }
 
 
@@ -1383,6 +1454,9 @@ sub doEvent_PlayerPlayerAction
     my $playerstr = getPlayerInfoString($player, $playerId);
     my $victimstr = getPlayerInfoString($victim, $victimId);
 
+    HLZ::fire('player_player_action', player => $player, victim => $victim, action => $action,
+        properties => \%properties) if $player && $victim;
+
     my $player_bonuspoints = 0;
     if (defined($properties{hlx_player_bonuspoints})) {
         $player_bonuspoints = $properties{hlx_player_bonuspoints};
@@ -1394,8 +1468,8 @@ sub doEvent_PlayerPlayerAction
 
     if ($playerId == $victimId) {
         $desc = "(IGNORED) PLAYER SAME AS VICTIM: ";
-    } elsif ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers}) {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+    } elsif (my $off = rankingOff()) {
+        $desc = "(IGNORED) $off: ";
     } elsif (checkBonusRound()) {
         $desc = "(IGNORED) BonusRound: ";
     } elsif ($player && $victim) {
@@ -1490,6 +1564,8 @@ sub doEvent_PlayerPlayerAction
                     $player->increment("session_skill", $reward_player, 1);
                     $victim->increment("skill", $victimreward, 1);
                     $victim->increment("session_skill", $victimreward, 1);
+                    HLZ::fire('points', player => $player, points => $reward_player, action => $action, reason => 'action');
+                    HLZ::fire('points', player => $victim, points => $victimreward, action => $action, reason => 'action');
                     
                     if ($g_servers{$s_addr}->{broadcasting_events} == 1) {
                         if ($g_servers{$s_addr}->{broadcasting_player_actions} == 1) {
@@ -1554,8 +1630,10 @@ sub doEvent_PlayerAction
     my $player = lookupPlayer($s_addr, $playerId, $playerUniqueId);
     my $playerstr = getPlayerInfoString($player, $playerId);
     
-    if ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers}) {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+    HLZ::fire('player_action', player => $player, action => $action, properties => \%properties) if $player;
+
+    if (my $off = rankingOff()) {
+        $desc = "(IGNORED) $off: ";
     } elsif (checkBonusRound()) {
         $desc = "(IGNORED) BonusRound: ";
     } elsif ($player) {
@@ -1770,6 +1848,7 @@ sub doEvent_PlayerAction
                 counter_add('action', $g_servers{$s_addr}->{game}, $action, 1);
                 $player->increment("skill", $reward_player);
                 $player->increment("session_skill", $reward_player);
+                HLZ::fire('points', player => $player, points => $reward_player, action => $action, reason => 'action') if $reward_player;
                 $p_name = getColor($player->{name},$player->{team});
                 $p_skill = $player->{skill};
 
@@ -1826,13 +1905,15 @@ sub doEvent_TeamAction
     my ($team, $action, %properties) = @_;
     my $desc="";
 
+    HLZ::fire('team_action', team => $team, action => $action, properties => \%properties);
+
     my $team_bonuspoints = 0;
     if (defined($properties{hlx_team_bonuspoints})) {
         $team_bonuspoints = $properties{hlx_team_bonuspoints};
     }
 
-    if ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers}) {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+    if (my $off = rankingOff()) {
+        $desc = "(IGNORED) $off: ";
 
     # Team events, such as Round_Win can still occur during Bonus Round        
     } elsif (checkBonusRound()) {
@@ -1891,16 +1972,21 @@ sub doEvent_TeamAction
 sub doEvent_WorldAction
 {
     my $rcmd = $g_servers{$s_addr}->{broadcasting_command};
-    my ($action) = @_;
+    my ($action, %properties) = @_;
     my $desc="";
+    HLZ::fire('world_action', action => $action, properties => \%properties);
     my $act_players = $g_servers{$s_addr}->{num_trackable_players};
     my $min_players = $g_servers{$s_addr}->{minplayers};
     my $HLstatsZ = $g_servers{$s_addr}->{play_game} == CS2() ? "HLstats\x07Z\x01" :
                   ($g_servers{$s_addr}->{play_game} == CSS() || $g_servers{$s_addr}->{play_game} == TF()) ? "HLstats\x03Z\x01" : "HLstatsZ";
-    if ($act_players < $min_players) {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
-        if ($action eq "Round_Start") {
+    # (a plugin that has the ranking off says so itself: the players are told what the daemon decided only)
+    my $off = rankingOff();
+    if ($off) {
+        $desc = "(IGNORED) $off: ";
+        if ($off eq "NOTMINPLAYERS" && $action eq "Round_Start") {
             $g_servers{$s_addr}->messageAll(sprintf("%s disabled! Need at least %s active players (%s/%s)",$HLstatsZ, $min_players, $act_players, $min_players),0,1);
+        } elsif ($off eq "NOOPPONENT" && $action eq "Round_Start") {
+            $g_servers{$s_addr}->messageAll(sprintf("%s disabled! Bots do not count: need a player to play against",$HLstatsZ),0,1);
         }
     } else {
         my $map = $g_servers{$s_addr}->get_map();
@@ -1912,7 +1998,7 @@ sub doEvent_WorldAction
             counter_add('action', $g_servers{$s_addr}->{game}, $map."_$action", 1);
             counter_add('action', $g_servers{$s_addr}->{game}, $action, 1);
             if ($team && $reward_team != 0) {
-                rewardTeam($team, $reward_team, $actionid, $actionname);
+                rewardTeam($team, $reward_team, $actionid, $actionname, $action);
             }
         } else {
             $desc = "(IGNORED) ";
@@ -1927,7 +2013,7 @@ sub doEvent_WorldAction
             $g_servers{$s_addr}->set("bonusroundtime_ts", $ev_remotetime);
             $g_servers{$s_addr}->set("lastdisabledbonus", $ev_remotetime);
             $g_servers{$s_addr}->set("bonusroundtime_state", 1);
-            if ($act_players >= $min_players) {
+            if (!$off) {
                 $g_servers{$s_addr}->messageAll(sprintf("Round Over - All actions/frags are ignored by %s until the next round starts",$HLstatsZ),0,1);
             }
         }
@@ -1943,7 +2029,8 @@ sub doEvent_WorldAction
                 doEvent_Chat("say",
                     $player->{"userid"},
                     $player->{"uniqueid"},
-                    $player->{auto_command}
+                    $player->{auto_command},
+                    1
                 );
             }
             $player->updateDB();
@@ -1971,7 +2058,8 @@ sub doEvent_WorldAction
                     doEvent_Chat("say",
                         $player->{"userid"},
                         $player->{"uniqueid"},
-                        $player->{auto_command}
+                        $player->{auto_command},
+                        1
                     );
                 }
             }
@@ -1994,9 +2082,10 @@ sub doEvent_WorldAction
 # E014. Chat
 #
 
+# $auto: not something the player typed just now, but the command he asked the daemon to repeat for him (hlx_auto)
 sub doEvent_Chat
 {
-    my ($msg_type, $playerId, $playerUniqueId, $message) = @_;
+    my ($msg_type, $playerId, $playerUniqueId, $message, $auto) = @_;
     my ($acc, $admin_msg, $cmd_accuracy, $cmd_actions, $cmd_cheaters, $cmd_clans, $cmd_help, $cmd_kills, $cmd_load,
         $cmd_maps, $cmd_players, $cmd_servers, $cmd_statsme, $cmd_status, $cmd_str, $cmd_targets, $cmd_weapons,
         $hlx_command, $hpk, $kd, $msg, $osd_string, $rcmd, $time, $userid);
@@ -2012,6 +2101,7 @@ sub doEvent_Chat
         $message = utf8_text($message);   # decoded once, whatever came (HLstats.plib)
         $message = substr($message, 0, 128);
         my $messagelen = length($message);
+        HLZ::fire('chat', player => $player, message => $message, type => $msg_type) unless $auto;
         
         if ($g_global_chat > 0 || $g_log_chat > 0) {
             $hlx_command = 0;
@@ -2786,6 +2876,8 @@ sub doEvent_ChangeMap
 {
     my ($type, $newmap) = @_;
     
+    HLZ::fire('map_change', map => $newmap, stage => $type);
+
     if ($newmap) {
         # CS2 does not log 'Started map' event, but 'Loading map' event before it should have populated $newmap already
         $g_servers{$s_addr}->set("map", $newmap);
@@ -2909,9 +3001,9 @@ sub doEvent_Statsme
     my $player    = lookupPlayer($s_addr, $playerId, $playerUniqueId);
     my $playerstr = getPlayerInfoString($player, $playerId);
 
-    if ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers})
+    if (my $off = rankingOff())
     {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+        $desc = "(IGNORED) $off: ";
     }
     elsif ($player)
     {
@@ -2997,9 +3089,9 @@ sub doEvent_Statsme2
     my $player = lookupPlayer($s_addr, $playerId, $playerUniqueId);
     my $playerstr = getPlayerInfoString($player, $playerId);
 
-    if ($g_servers{$s_addr}->{num_trackable_players} < $g_servers{$s_addr}->{minplayers})
+    if (my $off = rankingOff())
     {
-        $desc = "(IGNORED) NOTMINPLAYERS: ";
+        $desc = "(IGNORED) $off: ";
     }
     elsif ($player)
     {

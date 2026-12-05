@@ -1,0 +1,2283 @@
+# HLstatsZ - Real-time player and clan rankings and statistics
+# Originally HLstatsX Community Edition by Nicholas Hastings (2008–20XX)
+# Based on ELstatsNEO by Malte Bayer, HLstatsX by Tobias Oetzel, and HLstats by Simon Garner
+#
+# HLstats > HLstatsX > HLstatsX:CE > HLStatsZ
+# HLstatsZ continues a long lineage of open-source server stats tools for Half-Life and Source games.
+# This version is released under the GNU General Public License v2 or later.
+#
+# For current support and updates:
+#    https://snipezilla.com
+#    https://github.com/SnipeZilla
+#    https://forums.alliedmods.net/forumdisplay.php?f=156
+
+package HLZ;
+
+use strict;
+use Carp ();
+use POSIX ();
+use Scalar::Util ();
+use Time::HiRes ();
+
+use constant API_VERSION => 1;
+
+# A plugin that fails this many times within this many seconds is switched off
+my $MAX_ERRORS   = 10;
+my $ERROR_WINDOW = 60;
+
+# A call of a plugin that takes longer than this many seconds is printed, once a minute at most for each plugin:
+# the daemon handles no log line meanwhile
+my $SLOW_CALL  = 1;
+my $SLOW_EVERY = 60;
+
+# The hooks of API version 1. Where each is fired: hlstats.pl and HLstats_EventHandlers.plib (HLZ::fire).
+my %HOOKS = map { $_ => 1 } qw(
+    server_up server_down config_reload shutdown
+    line
+    player_connect player_enter player_leave player_team player_role player_name chat
+    kill suicide player_action player_player_action team_action world_action map_change
+    kill_counted teamkill_counted suicide_counted points
+);
+
+# A hook of a plugin, for what it tells the others (HLZ::announce): its name, a dot, the event ("Match.end")
+my $PLUGIN_HOOK = qr/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}\.[a-z][a-z0-9_]{0,31}\z/;
+
+my %plugins;        # the plugins that are loaded, by name
+my @plugins;        # the same, in the order they were loaded
+my %listeners;      # hook => [[plugin, code], ...]: only the hooks somebody asked for
+my $loaded = 0;     # load_plugins() ran
+my $pid    = $$;    # the daemon, not a process it started
+
+# The plugin whose file is being loaded or whose code is running: what HLZ::on(), HLZ::every() and HLZ::log() go by
+our $current;
+
+# The hook whose plugins are being called, and what one of them said the kill of a "kill" hook is worth to the
+# players (HLZ::kill_points, HLZ::kill_score): [points, name, points of the victim, score of the killer, score of the
+# victim]. What they add to the line of that kill (HLZ::kill_note).
+our $firing;
+my $kill_points;
+my @kill_notes;
+
+# How deep plugins are telling each other (HLZ::announce): one that answers an event with an event, and so on
+our $announcing = 0;
+my $MAX_ANNOUNCE = 8;
+
+# What plugins ask on the web (HLZ::http_get): how long an answer is waited for (seconds, by default and at most),
+# how many answers a plugin can be waiting for at once, and how big one can be (bytes)
+my $HTTP_SECONDS     = 10;
+my $HTTP_SECONDS_MAX = 60;
+my $HTTP_PENDING     = 20;
+my $HTTP_MAX_SIZE    = 2 * 1024 * 1024;
+my $http;           # the one that asks (Mojo::UserAgent): made when a plugin first asks
+
+# The colours of a text ({green}, {red}...: HLZ::colors). For the games that take any colour: red, green, blue.
+my %COLOR_HEX = (
+    white  => 'FFFFFF', grey   => 'CCCCCC', silver   => 'C0C0C0', bluegrey => 'B0C3D9',
+    red    => 'FF4040', darkred => '8B0000', lightred => 'FF8080', orange  => 'FFA500',
+    yellow => 'FFFF00', lightyellow => 'FFFFE0', gold => 'FFD700',
+    green  => '3EFF3E', lime   => '00FF00', olive    => '9EC34F',
+    blue   => '99CCFF', lightblue => 'ADD8E6', darkblue => '00008B',
+    purple => '800080', lightpurple => 'CC99FF', magenta => 'FF00FF',
+);
+# For Counter-Strike 2 and Global Offensive, which have 16 of their own: the ones that go through a console command
+# (two of them are a tab and a new line: yellow is gold there, silver is grey)
+my %COLOR_CS = (
+    white  => "\x01", grey   => "\x08", silver   => "\x08", bluegrey => "\x08",
+    red    => "\x07", darkred => "\x02", lightred => "\x0F", orange  => "\x10",
+    yellow => "\x10", lightyellow => "\x10", gold => "\x10",
+    green  => "\x04", lime   => "\x06", olive    => "\x05",
+    blue   => "\x0B", lightblue => "\x0B", darkblue => "\x0C",
+    purple => "\x0E", lightpurple => "\x03", magenta => "\x0E",
+);
+# For Fortress Forever, which has four
+my %COLOR_CARET = (
+    red  => '^2', darkred => '^2', lightred => '^2', orange => '^3', yellow => '^3', lightyellow => '^3', gold => '^3',
+    blue => '^1', lightblue => '^1', darkblue => '^1', bluegrey => '^1',
+);
+
+# What a database update is doing (HLZ::db_update): set, a statement that fails stops it
+our $updating;
+
+
+##
+## For the plugins
+##
+
+#
+# void HLZ::plugin (hash info)
+#
+# The first line of a plugin: who it is. name (letters, digits, space, - _ .) and api (the API version it was
+# written for: 1) are needed; version, author, description and url are what it likes to say of itself. site is the
+# name of its side on the website (the folder plugins/hlstatsz/<site> there), when it is not its name in lowercase:
+# HLstatsZ keeps what it knows of the plugin under it (hlstats_Plugins), and its settings (HLZ::settings()). A plugin
+# written for a newer API than the daemon has is not loaded, nor is a second plugin of the same name or site.
+# settings is what its settings are, said once for both of its sides: name => [default, least, most] for a number
+# (whole, unless one of the three is not), name => 'text' for a text and what it is before one is saved.
+# HLZ::settings() gives each of them, always, between what it can be; the website reads the same list
+# (pluginSetting(), pluginSettingsSave() and pluginSettingInput() there). A setting that is not in the list is given
+# as it was saved, and not at all before it is.
+#
+
+sub plugin
+{
+    my (%info) = @_;
+
+    my $p = $current;
+    Carp::croak("HLZ::plugin() is the first line of a plugin file in plugins/hlstatsz/") unless $p && $p->{loading};
+    Carp::croak("HLZ::plugin() is called once") if $p->{declared};
+
+    my $name = defined $info{name} ? $info{name} : '';
+    Carp::croak("HLZ::plugin(): name => 'MyPlugin' is missing (letters, digits, space, - _ . up to 32 characters)")
+        unless $name =~ /^[A-Za-z0-9][A-Za-z0-9 _.-]{0,31}$/;
+    Carp::croak("HLZ::plugin(): api => 1 is missing (the plugin API version \"$name\" was written for)")
+        unless defined $info{api} && $info{api} =~ /^[1-9]\d*$/;
+    Carp::croak("\"$name\" was written for plugin API $info{api}, this daemon has " . API_VERSION . ": update HLstatsZ")
+        if $info{api} > API_VERSION;
+    Carp::croak("a plugin named \"$name\" is loaded already ($plugins{$name}{file})") if $plugins{$name};
+    # Its name on the website (the folder of its side there), and in hlstats_Plugins: given, or its own in lowercase
+    my $site = defined $info{site} ? $info{site} : lc($name) =~ s/[^a-z0-9_]+/_/gr;
+    Carp::croak("HLZ::plugin(): site => '$site' is not the name of a folder of the website: lowercase letters, digits and _, 2 to 16 characters")
+        if defined $info{site} && $site !~ /^[a-z][a-z0-9_]{1,15}\z/;
+    my ($other) = grep { $_->{site} eq $site } values %plugins;
+    Carp::croak("HLZ::plugin(): \"$other->{name}\" goes by the site name \"$site\" already") if $other;
+
+    $p->{name}     = $name;
+    $p->{site}     = substr($site, 0, 32);
+    $p->{api}      = $info{api};
+    $p->{declared} = 1;
+    $p->{$_} = defined $info{$_} ? "$info{$_}" : '' foreach qw(version author description url);
+    $p->{settings} = _declared($info{settings}) if defined $info{settings};
+    return 1;
+}
+
+# What HLZ::plugin(settings => { ... }) says: name => { type => 'int', 'number' or 'text', default, min, max }
+sub _declared
+{
+    my ($said) = @_;
+
+    my $how = "HLZ::plugin(): settings => { name => [default, least, most], name => 'text' }";
+    Carp::croak($how) unless ref $said eq 'HASH';
+    my %declared;
+    foreach my $key (keys %$said) {
+        Carp::croak("$how: \"$key\" is not the name of a setting (lowercase letters, digits and _, 64 at most)")
+            unless $key =~ /^[a-z0-9_]{1,64}\z/;
+        my $is = $said->{$key};
+        if (ref $is eq 'ARRAY') {
+            my ($default, $min, $max) = @$is;
+            Carp::croak("$how: \"$key\" is a number: its default, the least and the most it can be, the default between them")
+                unless @$is == 3 && !(grep { !defined || ref || !Scalar::Util::looks_like_number($_) } @$is) && $min <= $default && $default <= $max;
+            my $whole = !grep { $_ != int($_) } @$is;
+            $declared{$key} = { type => $whole ? 'int' : 'number', default => $default + 0, min => $min + 0, max => $max + 0 };
+        } elsif (defined $is && !ref $is) {
+            Carp::croak("$how: \"$key\" is a number: say the least and the most it can be too, [$is, least, most]")
+                if length $is && Scalar::Util::looks_like_number($is);
+            $declared{$key} = { type => 'text', default => "$is" };
+        } else {
+            Carp::croak("$how: \"$key\" is neither");
+        }
+    }
+    return \%declared;
+}
+
+# A setting as it was saved, made what it was declared to be: a number between its least and its most (its default
+# when what was saved is no number), a text as it is
+sub _setting
+{
+    my ($is, $value) = @_;
+    return defined $value ? $value : $is->{default} if $is->{type} eq 'text';
+    return $is->{default} unless defined $value && $value =~ ($is->{type} eq 'int' ? qr/^-?\d{1,15}\z/ : qr/^-?\d{1,15}(?:\.\d{1,10})?\z/);
+    return $value < $is->{min} ? $is->{min} : $value > $is->{max} ? $is->{max} : $value + 0;
+}
+
+
+#
+# void HLZ::on (string hook, code callback)
+#
+# The callback is called, with the event (a hash reference), each time the hook is fired. Several hooks at once:
+# HLZ::on([qw(kill suicide)] => \&dead). A hook the daemon does not have is an error: HLZ::has_hook() tells.
+# What another plugin tells (HLZ::announce) is a hook too, 'Plugin.event': HLZ::on('Match.end' => \&rate). Asking
+# for it is never an error: a plugin that is not there tells nothing, and the callback is not called.
+#
+
+sub on
+{
+    my ($hooks, $code) = @_;
+
+    my $p = _caller('on');
+    Carp::croak("HLZ::on(hook => \\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    my @hooks = ref $hooks eq 'ARRAY' ? @$hooks : ($hooks);
+    foreach my $hook (@hooks) {
+        Carp::croak("HLZ::on(): there is no hook \"" . (defined $hook ? $hook : '') . "\" (HLZ::hooks() lists them; what a plugin tells is 'Plugin.event')")
+            unless defined $hook && ($HOOKS{$hook} || $hook =~ $PLUGIN_HOOK);
+    }
+    return if $p->{disabled};
+    foreach my $hook (@hooks) {
+        push @{ $listeners{$hook} }, [$p, $code];
+        $p->{hooks}++;
+    }
+    return 1;
+}
+
+
+#
+# int HLZ::every (number seconds, code callback)
+# int HLZ::after (number seconds, code callback)
+#
+# The callback is called every so many seconds (one at least), or once after so many. Returns what HLZ::cancel()
+# stops it with. While a log is imported (STDIN) there is no clock: nothing is set, and undef is returned.
+#
+
+sub every { return _timer('recurring', @_) }
+sub after { return _timer('timer', @_) }
+
+sub cancel
+{
+    my ($id) = @_;
+    return unless defined $id;
+    Mojo::IOLoop->remove($id);
+    delete $_->{timers}{$id} foreach @plugins, ($current ? ($current) : ());
+    return;
+}
+
+
+#
+# void HLZ::log (string text[, int level[, object server]])
+#
+# A line in the output of the daemon, under the name of the plugin. level: the DebugLevel of hlstats.conf it shows
+# at (1 by default: with the lines of the daemon itself; 3: with the events). server: the game server the line is
+# about, or its "ip:port": written in front of the line, where the daemon writes it for its own.
+#
+
+sub log
+{
+    my ($text, $level, $server) = @_;
+    my $code = $current ? uc($current->{name}) : 'PLUGIN';
+    $code =~ tr/ /_/;
+    my $addr = Scalar::Util::blessed($server) ? "$server->{address}:$server->{port}" : defined $server && !ref $server ? "$server" : "";
+    main::printEvent($code, defined $text ? $text : '', $level || 1, $addr);
+    return;
+}
+
+
+#
+# object HLZ::server ([string address])
+# list   HLZ::servers ()
+#
+# The game server the line being handled came from (inside a hook: the same as the server of the event), or the
+# one at "ip:port"; undef when the daemon has none. All the game servers the daemon is tracking right now.
+#
+
+sub server
+{
+    my ($addr) = @_;
+    $addr = $main::s_addr unless defined $addr;
+    return undef unless defined $addr && length $addr;
+    my $server = $main::g_servers{$addr};
+    return Scalar::Util::blessed($server) ? $server : undef;
+}
+
+sub servers
+{
+    return grep { Scalar::Util::blessed($_) } values %main::g_servers;
+}
+
+
+#
+# list   HLZ::players ([object server])
+# object HLZ::player (object server, string steamid)
+#
+# The players on a server (bots too: is_bot), by default the server of the line being handled. The one with that
+# Steam ID ("STEAM_0:1:234", "[U:1:469]", or "1:234" as the daemon keeps it: uniqueid), or undef: also when there is
+# no server, as HLZ::server("ip:port") says of one the daemon let go of while a plugin was waiting for something.
+#
+
+sub players
+{
+    my ($server) = @_;
+    $server = server() unless defined $server;
+    return () unless Scalar::Util::blessed($server) && ref $server->{srv_players} eq 'HASH';
+    return values %{ $server->{srv_players} };
+}
+
+sub player
+{
+    my ($server, $id) = @_;
+    return undef unless defined $id && Scalar::Util::blessed($server);
+    $id =~ s!\[U:1:(\d+)\]!'STEAM_0:' . ($1 % 2) . ':' . int($1 / 2)!e;
+    $id =~ s/^STEAM_[0-9]+?://;
+    foreach my $player (players($server)) {
+        return $player if defined $player->{uniqueid} && $player->{uniqueid} eq $id;
+    }
+    return undef;
+}
+
+
+#
+# bool HLZ::is_admin (object player)
+#
+# Whether a player is an admin of the game server he is on: one of the Admins in the settings of the server (Game
+# Settings > Edit Servers). 0 for a bot, and for a player who is not on a server any more.
+#
+
+sub is_admin
+{
+    my ($player) = @_;
+    return 0 unless Scalar::Util::blessed($player) && !$player->{is_bot} && defined $player->{uniqueid};
+    my $server = server($player->{server}) or return 0;
+    return $server->is_admin($player->{uniqueid}) ? 1 : 0;
+}
+
+
+#
+# string HLZ::steamid64 (object player)
+# string HLZ::steamid64 (string steamid)
+#
+# The Steam ID of a player as the pages and the Web API of Steam know it: "76561197960265728" and up, 17 digits.
+# From a player, or from an id in any of the forms of HLZ::player(). "" for a bot, and for what is no Steam ID.
+#
+
+sub steamid64
+{
+    my ($who) = @_;
+    my $id = Scalar::Util::blessed($who) ? $who->{uniqueid} : $who;
+    return '' unless defined $id && !ref $id;
+    return $id if $id =~ /^7656119\d{10}\z/;
+    $id =~ s!^\[U:1:(\d+)\]\z!($1 % 2) . ':' . int($1 / 2)!e;
+    $id =~ s/^STEAM_[0-9]+://;
+    return '' unless $id =~ /^([01]):(\d{1,10})\z/;
+    require Math::BigInt;    # (17 digits: more than a number of a 32-bit Perl holds)
+    return Math::BigInt->new('76561197960265728')->badd($2)->badd($2)->badd($1)->bstr();
+}
+
+
+#
+# bool HLZ::importing ()
+#
+# The daemon is reading a log file (STDIN), not the game servers: no timer runs, no rcon command is sent, and the
+# time of an event is the one written in its line.
+#
+
+sub importing
+{
+    return $main::g_stdin ? 1 : 0;
+}
+
+
+#
+# object HLZ::query (string sql[, list values])
+# int    HLZ::execute (string sql[, list values])
+# object HLZ::execute_cached (string id, string sql[, list values])
+#
+# The database of the daemon, with ? for each value. query: a SELECT, returns the statement to fetch the rows from
+# (fetchrow_array, then finish), or undef when it failed. execute: a statement that changes rows, returns how many
+# (undef when it failed). execute_cached: the same statement many times, prepared once under an id of the plugin's
+# choice. Inside a step of HLZ::db_update(), a query or an execute that fails stops the update instead.
+#
+
+sub query
+{
+    my $sth = main::query_now(@_);
+    die(($DBI::errstr || "the statement failed") . "\n") if $updating && (!$sth || $sth->err);
+    return $sth;
+}
+
+sub execute
+{
+    my $rows = main::exec_now(@_);
+    die(($DBI::errstr || "the statement failed") . "\n") if $updating && !defined $rows;
+    return $rows;
+}
+
+sub execute_cached
+{
+    my ($id, @rest) = @_;
+    Carp::croak("HLZ::execute_cached(id, sql, values): the id is missing") unless defined $id && length $id;
+    # Its own ids for each plugin: two plugins can both have a "save"
+    return main::exec_cache('plugin ' . ($current ? $current->{name} : '') . ": $id", @rest);
+}
+
+
+#
+# string HLZ::option (string keyname)
+#
+# An option of HLstatsZ itself (hlstats_Options: what its admin pages write), read from the database at each call.
+# undef when there is none of that name. The settings of a plugin are HLZ::settings().
+#
+
+sub option
+{
+    my ($key) = @_;
+    my $sth = main::query_now("SELECT value FROM hlstats_Options WHERE keyname = ?", $key) or return undef;
+    my ($value) = $sth->fetchrow_array;
+    $sth->finish;
+    return $value;
+}
+
+
+#
+# hashref HLZ::settings ()
+# void    HLZ::settings (code callback)
+# bool    HLZ::enabled ()
+# void    HLZ::problem (string text)
+#
+# What the website keeps of the plugin, read from the database at each call: its settings (name => value, what its
+# page in Admin > Plugins saved: hlstats_Plugin_Settings), and whether an admin switched it on there (Manage
+# Plugins: hlstats_Plugins). Both under the site name of the plugin (HLZ::plugin(site => ...)). Nothing is known of
+# a plugin that has no side on the website: no setting, and not enabled.
+# The settings the plugin declared (HLZ::plugin(settings => ...)) are always there, each between what it can be: its
+# default until one is saved, and when what was saved is not one. The others are there as they were saved, once they
+# are. (What the site keeps there for itself, under names with a dot, is not a setting.)
+# With a callback: it is called now with the settings and whether the plugin is on (1 or 0), and again each time one
+# of the two changed: the daemon looks once a minute, for all the plugins at once. A plugin has one such callback.
+# problem: what keeps the plugin from doing its work, for the website to show the admin (Manage Plugins); '' when
+# nothing does any more. Written when it changes. That the plugin is running, the daemon writes by itself every
+# minute (hlstats_Plugins.seen).
+#
+
+sub settings
+{
+    my ($code) = @_;
+    my $p = _caller('settings');
+    return _settings($p) unless @_;
+
+    Carp::croak("HLZ::settings(\\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    $p->{watch} = { code => $code };
+    _watch($p);
+    return;
+}
+
+# (sure: undef when the database did not answer, and not what the settings are without what was saved)
+sub _settings
+{
+    my ($p, $sure) = @_;
+    my %set;
+    my $sth = main::query_now("SELECT keyname, value FROM hlstats_Plugin_Settings WHERE plugin = ?", $p->{site});
+    return undef if $sure && (!$sth || $sth->err);
+    if ($sth) {
+        while (my ($key, $value) = $sth->fetchrow_array) {
+            $set{$key} = $value unless $key =~ /\./;    # (the site's own: menu.order, daemon.settings...)
+        }
+        $sth->finish;
+    }
+    if (my $declared = $p->{settings}) {
+        $set{$_} = _setting($declared->{$_}, $set{$_}) foreach keys %$declared;
+    }
+    return \%set;
+}
+
+# The callback of HLZ::settings(), when the settings or the state of the plugin are not what it was last given
+sub _watch
+{
+    my ($p) = @_;
+    my $watch = $p->{watch} or return;
+    return if $p->{disabled};
+
+    # (a database that does not answer says nothing: the plugin keeps what it was last given)
+    my $set = _settings($p, 1) or return;
+    my $sth = main::query_now("SELECT state FROM hlstats_Plugins WHERE name = ?", $p->{site});
+    return if !$sth || $sth->err;
+    my ($state) = $sth->fetchrow_array;
+    $sth->finish;
+    my $on = defined $state && ($state == 1 || $state == 2) ? 1 : 0;
+    delete @$p{qw(added queries)} unless $on;    # (as HLZ::enabled(): what it adds is added again once it is on)
+
+    my $now = join("\0", $on, map { ($_, defined $set->{$_} ? $set->{$_} : '') } sort keys %$set);
+    return if defined $watch->{last} && $watch->{last} eq $now;
+    $watch->{last} = $now;
+    _call($p, "settings", $watch->{code}, $set, $on);
+    return;
+}
+
+# What the plugin says its settings are (HLZ::plugin(settings => ...)), for its side on the website: one line of
+# hlstats_Plugin_Settings under a name only HLstatsZ writes there (daemon.settings: the names of a plugin's own
+# settings have no dot), as JSON, name => { type, default, min, max }. Written when the plugin is loaded, and put
+# back when it is gone (an uninstall on the website takes the settings away, and the daemon side is still running).
+# A plugin that says none has no such line.
+sub _declare
+{
+    my ($p, $loaded) = @_;
+    return if $main::g_stdin || !_plugins_table();
+
+    local $@;
+    eval {
+        if (!$p->{settings} || !%{ $p->{settings} }) {
+            main::exec_now("DELETE FROM hlstats_Plugin_Settings WHERE plugin = ? AND keyname = 'daemon.settings'", $p->{site}) if $loaded;
+            return 1;
+        }
+        require Mojo::JSON;
+        my $json = Mojo::JSON::to_json($p->{settings});
+        main::exec_now("
+            INSERT INTO hlstats_Plugin_Settings (plugin, keyname, value) VALUES (?, 'daemon.settings', ?)
+            ON DUPLICATE KEY UPDATE value = " . ($loaded ? "VALUES(value)" : "value") . "
+        ", $p->{site}, $json);
+        1;
+    };
+    return;
+}
+
+sub enabled
+{
+    my $p = _caller('enabled');
+    my $sth = main::query_now("SELECT state FROM hlstats_Plugins WHERE name = ?", $p->{site}) or return 0;
+    my ($state) = $sth->fetchrow_array;
+    $sth->finish;
+    my $on = defined $state && ($state == 1 || $state == 2) ? 1 : 0;
+    # Off, what the plugin adds (its daily awards and their queries, its ribbons) is added again once it is on again:
+    # the admin may have taken it off the website meanwhile, with its settings
+    delete @$p{qw(added queries)} unless $on;
+    return $on;
+}
+
+sub problem
+{
+    my ($text) = @_;
+    my $p = _caller('problem');
+    $text = defined $text ? substr("$text", 0, 255) : '';
+    return if defined $p->{problem} && $p->{problem} eq $text;
+    $p->{problem} = $text;
+    _seen($p) unless $main::g_stdin;
+    return;
+}
+
+
+#
+# int HLZ::db_update (int step => code, ...)
+#
+# The tables of a plugin, made and changed when it is loaded: HLZ::db_update(1 => sub { ... }, 2 => sub { ... }).
+# A step is a number and the code that makes the change, with HLZ::execute(). The steps above the one the database
+# is at for this plugin are run, in the order of their numbers, each one once: a release of the plugin that needs a
+# change adds a step. Where the database is at: the table hlstats_Plugins (dbversion, version, updatedAt, on the line
+# of the plugin's site name), there for the website to read too.
+# A statement that fails stops the update: the plugin is not loaded and the daemon says why. That step is run again
+# at the next start, so it is written to run twice without harm (CREATE TABLE IF NOT EXISTS, HLZ::has_column()).
+# Returns the step the database is at.
+#
+
+sub db_update
+{
+    my (@steps) = @_;
+
+    my $p = _caller('db_update');
+    Carp::croak("HLZ::db_update() is called once, when the plugin file is loaded") if !$p->{loading} || defined $p->{dbversion};
+    my %code = @steps % 2 ? () : @steps;
+    Carp::croak("HLZ::db_update(1 => sub { ... }, 2 => sub { ... }): each step is a number (1, 2, 3...) and its code")
+        if !%code || keys(%code) * 2 != @steps || grep { !/^[1-9]\d{0,8}$/ || ref $code{$_} ne 'CODE' } keys %code;
+
+    my $at = eval { _db_update($p, \%code) };
+    if (!defined $at) {
+        my $err = "$@";
+        $err =~ s/\s+\z//;
+        Carp::croak("its database update stopped at $err");
+    }
+    $p->{dbversion} = $at;
+    return $at;
+}
+
+sub _db_update
+{
+    my ($p, $code) = @_;
+
+    local $updating = "the table hlstats_Plugins";
+    _plugins_table() or die "it cannot be made\n";
+
+    # One daemon at a time: two of them on the same database can start together
+    my $lock    = "hlstatsz plugin $p->{name}";
+    my $version = substr($p->{version}, 0, 32);
+    _value("SELECT GET_LOCK(?, 30)", $lock) or die "$updating: another HLstatsZ is updating the database of this plugin\n";
+    my $at = eval {
+        my $at = _value("SELECT dbversion FROM hlstats_Plugins WHERE name = ?", $p->{site}) || 0;
+        foreach my $step (sort { $a <=> $b } keys %$code) {
+            next if $step <= $at;
+            $updating = "step $step";
+            $code->{$step}->();
+            execute("
+                INSERT INTO hlstats_Plugins (name, dbversion, version, updatedAt) VALUES (?, ?, ?, UNIX_TIMESTAMP())
+                ON DUPLICATE KEY UPDATE dbversion = VALUES(dbversion), version = VALUES(version), updatedAt = VALUES(updatedAt)
+            ", $p->{site}, $step, $version);
+            _report("$p->{name}: database update $step done");
+            $at = $step;
+        }
+        $updating = "the table hlstats_Plugins";
+        execute("UPDATE hlstats_Plugins SET version = ? WHERE name = ? AND version <> ?", $version, $p->{site}, $version);
+        $at;
+    };
+    my $err = "$@";
+    eval { _value("SELECT RELEASE_LOCK(?)", $lock) };
+    die "$updating: $err" unless defined $at;
+    return $at;
+}
+
+# The first value of the first row of a SELECT
+sub _value
+{
+    my $sth = main::query_now(@_);
+    die(($DBI::errstr || "the statement failed") . "\n") if !$sth || $sth->err;
+    my ($value) = $sth->fetchrow_array;
+    $sth->finish;
+    return $value;
+}
+
+
+#
+# bool _plugins_table ()
+#
+# The table where HLstatsZ keeps what it knows of each plugin. Its website makes it (its install, and its update 94):
+# made here the same when it is not there yet. False when it cannot be.
+#
+
+my $plugins_table;
+sub _plugins_table
+{
+    return $plugins_table if defined $plugins_table;
+    my $ok = eval {
+        main::exec_now("
+            CREATE TABLE IF NOT EXISTS `hlstats_Plugins` (
+              `name` varchar(32) NOT NULL default '',
+              `state` tinyint(3) unsigned NOT NULL default '0',
+              `webdb` varchar(64) NOT NULL default '',
+              `dbversion` int(10) unsigned NOT NULL default '0',
+              `version` varchar(32) NOT NULL default '',
+              `updatedAt` int(10) unsigned NOT NULL default '0',
+              `seen` int(10) unsigned NOT NULL default '0',
+              `problem` varchar(255) NOT NULL default '',
+              PRIMARY KEY  (`name`)
+            ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci
+        ") // die "\n";
+        1;
+    };
+    $plugins_table = $ok ? 1 : 0;
+    _report("the table hlstats_Plugins cannot be made: " . ($DBI::errstr || 'the database said no') . ". What the plugins say of themselves is not written", 1)
+        unless $ok;
+    return $plugins_table;
+}
+
+#
+# void _seen (hashref plugin)
+#
+# Writes that a plugin is running, its version and what keeps it from working, on its line of hlstats_Plugins: every
+# minute for each plugin that is loaded (load_plugins()), and when a plugin says another problem.
+#
+
+sub _seen
+{
+    my ($p) = @_;
+    return unless _plugins_table();
+    main::exec_now("
+        INSERT INTO hlstats_Plugins (name, version, seen, problem) VALUES (?, ?, ?, ?)
+        ON DUPLICATE KEY UPDATE version = VALUES(version), seen = VALUES(seen), problem = VALUES(problem)
+    ", $p->{site}, substr($p->{version}, 0, 32), time(), defined $p->{problem} ? $p->{problem} : '');
+    return;
+}
+
+sub _heartbeat
+{
+    return if $main::g_stdin;
+    foreach my $p (grep { !$_->{disabled} } @plugins) {
+        _seen($p);
+        _declare($p);
+        _watch($p);
+    }
+    return;
+}
+
+
+#
+# bool HLZ::has_table (string table)
+# bool HLZ::has_column (string table, string column)
+#
+# Whether the database has the table, and the table the column: what a step of HLZ::db_update() asks before it
+# adds one.
+#
+
+sub has_table
+{
+    my ($table) = @_;
+    return _value("SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?", $table) ? 1 : 0;
+}
+
+sub has_column
+{
+    my ($table, $column) = @_;
+    return _value("SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+        $table, $column) ? 1 : 0;
+}
+
+
+#
+# bool HLZ::http_get (string url, code callback[, number seconds])
+# bool HLZ::can_https ()
+# HLZ::json_decode (string text)
+#
+# Asks an address of the web (GET) without waiting for it: the daemon goes on with its log lines, and the callback
+# is called once, when the answer came or did not. It gets one hash reference:
+#   ok      1 when the answer is a good one (HTTP 200 to 299)
+#   status  its HTTP status (200, 403, 429...), 0 when there was no answer
+#   body    what was answered, "" when nothing was
+#   error   why there is no good answer: "Connect timeout", "403 Forbidden"... "" when ok
+# HLZ::json_decode() makes the data of a body that is JSON, and undef of one that is not.
+#   - seconds: how long the answer is waited for, 10 by default, 60 at most. No answer by then is an error.
+#   - Returns 1 when it asked, and the callback will be called. 0 when it did not, and it will not: while a log is
+#     imported (there is no network then), for an address that is not http:// or https://, and when the plugin is
+#     waiting for 20 answers already.
+#   - An https:// address needs the Perl module IO::Socket::SSL, which most installs have: HLZ::can_https() tells.
+#     Without it the callback gets the error, and nothing is asked.
+#   - The address is never printed by the daemon: it can hold a key.
+#   - An answer bigger than 2 MB is an error. The plugin asks its own questions one after the other when it has
+#     many: a web service that is asked too fast stops answering.
+#
+
+sub http_get
+{
+    my ($url, $code, $seconds) = @_;
+
+    my $p = _caller('http_get');
+    Carp::croak("HLZ::http_get(url => \\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    Carp::croak("HLZ::http_get(url => \\&callback, seconds): seconds is a number, 1 to $HTTP_SECONDS_MAX")
+        if defined $seconds && !(Scalar::Util::looks_like_number($seconds) && $seconds >= 1);
+    return 0 if $main::g_stdin || $p->{disabled};
+    return 0 unless defined $url && !ref $url && $url =~ m{^https?://[^\s/]+}i;
+    return 0 if ($p->{asking} || 0) >= $HTTP_PENDING;
+
+    $seconds = $HTTP_SECONDS unless defined $seconds;
+    $seconds = $HTTP_SECONDS_MAX if $seconds > $HTTP_SECONDS_MAX;
+
+    $p->{asking}++;
+    my $answer = sub {
+        my ($result) = @_;
+        $p->{asking}-- if $p->{asking};
+        _call($p, "web answer", $code, $result);
+    };
+
+    if ($url =~ /^https:/i && !can_https()) {
+        Mojo::IOLoop->next_tick(sub {
+            $answer->({ ok => 0, status => 0, body => '', error => 'https needs the Perl module IO::Socket::SSL, which is not installed' });
+        });
+        return 1;
+    }
+
+    if (!$http) {
+        require Mojo::UserAgent;
+        $http = Mojo::UserAgent->new(max_redirects => 2, connect_timeout => 5, max_response_size => $HTTP_MAX_SIZE);
+        $http->transactor->name("HLstatsZ/" . (defined $main::g_version ? $main::g_version : ''));
+    }
+    $http->request_timeout($seconds);    # (read when a request starts: each one its own)
+    $http->get($url => sub {
+        my ($ua, $tx) = @_;
+        my $res    = $tx->res;
+        my $status = $res->code || 0;
+        my $error  = '';
+        if (my $err = $tx->error) {
+            $error = defined $err->{code} ? "$err->{code} $err->{message}" : (defined $err->{message} ? "$err->{message}" : 'no answer');
+        } elsif ($status < 200 || $status > 299) {
+            $error = "$status " . ($res->message || '');
+        }
+        my $body = $res->body;
+        $answer->({ ok => $error eq '' ? 1 : 0, status => $status, body => defined $body ? $body : '', error => $error });
+    });
+    return 1;
+}
+
+sub can_https
+{
+    require Mojo::IOLoop::TLS;
+    return Mojo::IOLoop::TLS->can_tls ? 1 : 0;
+}
+
+sub json_decode
+{
+    my ($text) = @_;
+    return undef unless defined $text && !ref $text && length $text;
+    require Mojo::JSON;
+    return scalar eval { Mojo::JSON::decode_json($text) };
+}
+
+
+#
+# void HLZ::say (object server, string text)
+# void HLZ::tell (object player, string text)
+# HLZ::rcon (object server, string command[, string command...])
+# bool HLZ::kick (object player, string reason)
+#
+# A line of chat to everybody on a server, or to one player, the way the daemon shows its own messages (HLZ::show()
+# for the middle of the screen, the hint box or a menu, and for colours). A console command on a game server: sent without waiting when the answer is not asked for (the usual case); asking for the
+# answer makes the daemon wait for the game server.
+# kick takes a player off his game server: he reads the reason as he is disconnected. Not a bot. It is said in the
+# output of the daemon, under the name of the plugin. Returns 1 when the game server was told to.
+#
+
+sub say
+{
+    my ($server, $text) = @_;
+    return unless Scalar::Util::blessed($server) && defined $text && length $text;
+    $server->messageAll($text, '', 1);
+    return;
+}
+
+sub tell
+{
+    my ($player, $text) = @_;
+    return unless Scalar::Util::blessed($player) && !$player->{is_bot} && defined $text && length $text;
+    my $server = server($player->{server}) or return;
+    $server->messageMany($text, 0, $player->{userid});
+    return;
+}
+
+# Several commands in one call are sent together, never waited for: in one packet to a Source or Counter-Strike 2
+# server ("a;b;c", $RCON_PACKET characters a packet at most), one after the other to a GoldSrc server. Returns 1.
+# (A ";" inside a command is taken out, as the daemon does for its own: one command each.)
+#
+
+our $RCON_PACKET = 480;
+
+sub rcon
+{
+    my ($server, @commands) = @_;
+    return unless Scalar::Util::blessed($server);
+    @commands = grep { defined && !ref && length } @commands;
+    return unless @commands;
+    return $server->dorcon($commands[0]) if @commands == 1;
+
+    my (@packet, $size);
+    foreach my $command (@commands) {
+        (my $one = $command) =~ s/;//g;
+        next unless $one =~ /\S/;
+        if (@packet && $size + length($one) + 1 > $RCON_PACKET) {
+            $server->dorcon_multi(@packet);
+            @packet = ();
+        }
+        $size = 0 unless @packet;
+        push @packet, $one;
+        $size += length($one) + 1;
+    }
+    $server->dorcon_multi(@packet) if @packet;
+    return 1;
+}
+
+sub kick
+{
+    my ($player, $reason) = @_;
+    return 0 unless Scalar::Util::blessed($player) && !$player->{is_bot};
+    my $server = server($player->{server}) or return 0;
+    my $userid = $player->{userid};
+    return 0 unless defined $userid && $userid =~ /^\d+\z/;
+
+    $reason = defined $reason && !ref $reason ? "$reason" : '';
+    $reason =~ s/[\x00-\x1f\x7f";]//g;    # it goes through the console of the game server
+    $reason = substr($reason, 0, 120);
+    # By his number on the server, which every game takes (a Steam ID is not written the same way in all of them):
+    # "kick #3" for GoldSrc, "kickid 3" for Source and Counter-Strike 2
+    $server->dorcon(($server->{game_engine} == 1 ? "kick #$userid" : "kickid $userid") . " \"$reason\"");
+    _report_at($server, ($current ? $current->{name} : 'A plugin') . ": kicked " . (defined $player->{name} ? $player->{name} : '?')
+        . (length $reason ? " ($reason)" : ''));
+    return 1;
+}
+
+
+#
+# string HLZ::colors (object server, string text)
+#
+# The colours of a text, the way the game of the server writes them. In the text a colour is a word in braces, and
+# what follows has it, until the next one:
+#   {default} {team} {white} {grey} {silver} {bluegrey} {red} {darkred} {lightred} {orange} {yellow} {lightyellow}
+#   {gold} {green} {lime} {olive} {blue} {lightblue} {darkblue} {purple} {lightpurple} {magenta}
+# {team} is the colour of the team of who reads it. What each game shows:
+#   - Counter-Strike 2 (and Global Offensive): its 16 colours; yellow is gold there, silver and bluegrey are grey.
+#   - Counter-Strike: Source, Team Fortress 2, Day of Defeat: Source, Half-Life 2 Deathmatch (SourceMod): all of them.
+#   - The other Source games with colours, and Counter-Strike 1.6 (AMX Mod X): default, team, and one colour for all
+#     the others, the one the daemon writes its own messages with (green; olive too in Source).
+#   - Fortress Forever: default, red, blue, yellow, green.
+#   - A server without a game plugin that shows colours, and no server at all (undef): the words are taken out.
+# Braces around another word ({name}, {map}) are left as they are. For the chat: HLZ::say(), HLZ::tell(); HLZ::show()
+# does it by itself.
+#
+
+sub colors
+{
+    my ($server, $text) = @_;
+    return '' unless defined $text && !ref $text;
+    my $style = _color_style($server);
+    $text =~ s/(\{([A-Za-z]{3,11})\})/_color($style, $server, lc $2, $1)/ge;
+    return $text;
+}
+
+# How the game of a server writes colours: 'cs', 'hex', 'basic', 'caret', or '' when it shows none. The daemon chose
+# it for its own messages when it read the settings of the server (format_color and the like).
+sub _color_style
+{
+    my ($server) = @_;
+    return '' unless Scalar::Util::blessed($server) && defined $server->{format_color} && $server->{format_color} eq ' 1';
+    my $end = defined $server->{format_actionend} ? $server->{format_actionend} : '';
+    return 'caret' if $end eq '^0';
+    return ''      if $end ne "\x01" || !defined &main::CS2;
+    my $game = defined $server->{play_game} ? $server->{play_game} : -1;
+    return 'cs'  if $game == main::CS2() || $game == main::CSGO();
+    return 'hex' if $server->{mod} eq 'SOURCEMOD' && grep({ $game == $_ } main::CSS(), main::TF(), main::DODS(), main::HL2MP());
+    return 'basic';
+}
+
+sub _color
+{
+    my ($style, $server, $name, $as_written) = @_;
+    $name = 'grey' if $name eq 'gray';
+    $name = 'team' if $name eq 'teamcolor';
+    return $as_written unless $name eq 'default' || $name eq 'team' || $COLOR_HEX{$name};    # (another word: not a colour)
+    return '' if $style eq '';
+    if ($style eq 'caret') {
+        return $name eq 'default' ? '^0' : ($COLOR_CARET{$name} || '^4');
+    }
+    return "\x01" if $name eq 'default';
+    return "\x03" if $name eq 'team';
+    return $COLOR_CS{$name} if $style eq 'cs';
+    if ($style eq 'hex') {
+        return $name eq 'green' ? "\x04" : $name eq 'olive' ? "\x05" : "\x07$COLOR_HEX{$name}";
+    }
+    return "\x01" if $name =~ /^(?:white|grey|silver|bluegrey)\z/;
+    return "\x05" if $name eq 'olive' && $server->{mod} eq 'SOURCEMOD';
+    return defined $server->{format_action} && length $server->{format_action} ? $server->{format_action} : "\x04";
+}
+
+
+#
+# string HLZ::show (object server, string where, string text[, int seconds])
+# string HLZ::show (object player, string where, string text[, int seconds])
+#
+# Shows a text to everybody on a server (not the bots), or to one player, where the game plugin of the server can:
+#   chat    the chat, with colours ({green}...: HLZ::colors)
+#   center  the middle of the screen
+#   hint    the hint box
+#   menu    a menu that stays, seconds long (10 by default)
+# A game plugin that cannot show it there (or a server without one) shows it in the chat. The middle of the screen
+# of one player is his hint box. "<br>" in the text starts a new line: a new line of chat, of the menu, and of the
+# middle of the screen in Counter-Strike 2; a space elsewhere. Colours are for the chat: they are taken out elsewhere.
+# Returns where it was shown, "" when it was not (nobody to show it to, no text).
+#
+
+sub show
+{
+    my ($target, $where, $text, $seconds) = @_;
+
+    return '' unless Scalar::Util::blessed($target) && defined $text && !ref $text;
+    $where = 'chat' unless defined $where && $where =~ /^(?:chat|center|hint|menu)\z/;
+
+    my ($server, $one, @userids);
+    if (ref $target->{srv_players} eq 'HASH') {
+        $server  = $target;
+        @userids = map { $_->{userid} } grep { !$_->{is_bot} && defined $_->{userid} && $_->{userid} =~ /^\d+\z/ } players($server);
+    } else {
+        $one    = $target;
+        $server = server($one->{server});
+        @userids = ($one->{userid}) if !$one->{is_bot} && defined $one->{userid} && $one->{userid} =~ /^\d+\z/;
+    }
+    return '' unless $server && @userids;
+    my @lines = grep { length } map { my $line = $_; $line =~ s/^\s+|\s+\z//g; $line } split(/<br\s*\/?>|[\r\n]+/i, $text);
+    return '' unless @lines;
+    my @plain = map { colors(undef, $_) } @lines;
+    my $cs2   = defined &main::CS2 && defined $server->{play_game} && $server->{play_game} == main::CS2();
+
+    if ($where eq 'center') {
+        my $cmd = defined $server->{broadcasting_command_announce} ? $server->{broadcasting_command_announce} : '';
+        if (!$one && $cmd ne '' && $cmd !~ /^say\b/) {
+            $server->dorcon("$cmd " . $server->quoteparam(join($cs2 ? '<br>' : ' ', @plain)));
+            return 'center';
+        }
+        $where = 'hint';
+    }
+    if ($where eq 'hint') {
+        my $cmd = defined $server->{player_command_hint} ? $server->{player_command_hint} : '';
+        if ($cmd ne '') {
+            my $line = $server->quoteparam(join(' ', @plain));
+            if ($server->{mod} eq 'SOURCEMOD' && !$cs2) {
+                # (the SourceMod plugin takes a list of players)
+                $server->dorcon(sprintf('%s "%s" %s', $cmd, join(',', splice(@userids, 0, 30)), $line)) while @userids;
+            } else {
+                $server->dorcon(sprintf('%s %s %s', $cmd, $server->format_userid($_), $line)) foreach @userids;
+            }
+            return 'hint';
+        }
+        $where = 'chat';
+    }
+    if ($where eq 'menu') {
+        my $cmd = defined $server->{player_command_osd} ? $server->{player_command_osd} : '';
+        if ($cmd ne '') {
+            $seconds = 10 unless defined $seconds && $seconds =~ /^\d+\z/ && $seconds >= 1 && $seconds <= 120;
+            my $body = $server->quoteparam(join('\n', @plain));
+            $server->dorcon(sprintf('%s "%d" %s %s', $cmd, $seconds, $server->format_userid($_), $body)) foreach @userids;
+            return 'menu';
+        }
+    }
+    foreach my $line (@lines) {
+        $line = colors($server, $line);
+        if ($one) {
+            $server->messageMany($line, 0, @userids);
+        } else {
+            $server->messageAll($line, '', 1);
+        }
+    }
+    return 'chat';
+}
+
+
+#
+# bool HLZ::can_show (object server, string where)
+# bool HLZ::can_show (object player, string where)
+#
+# Whether HLZ::show() shows a text there on that server, or to that player: 'chat' (always), 'center', 'hint' or
+# 'menu'. What the game plugin of a server cannot show there, HLZ::show() shows in the chat: a plugin that says the
+# same in the chat anyway asks first, and shows it only where it can be shown.
+#
+
+sub can_show
+{
+    my ($target, $where) = @_;
+    return 0 unless Scalar::Util::blessed($target) && defined $where && $where =~ /^(?:chat|center|hint|menu)\z/;
+    my $one    = ref $target->{srv_players} eq 'HASH' ? 0 : 1;
+    my $server = $one ? server($target->{server}) : $target;
+    return 0 unless $server;
+    return 1 if $where eq 'chat';
+
+    my $has = sub { my $cmd = $server->{ $_[0] }; return defined $cmd ? $cmd : '' };
+    return $has->('player_command_osd') ne '' ? 1 : 0 if $where eq 'menu';
+    # (the middle of the screen: with its own command for everybody on a server; else, and for one player, the hint box)
+    my $announce = $has->('broadcasting_command_announce');
+    return 1 if $where eq 'center' && !$one && $announce ne '' && $announce !~ /^say\b/;
+    return $has->('player_command_hint') ne '' ? 1 : 0;
+}
+
+
+#
+# bool HLZ::pings (object server, code callback)
+#
+# Asks a game server for the pings of its players, without waiting for the answer: the daemon itself asks now and
+# then only. When the answer came, each player of the server has his ping in his field ping (milliseconds; the one
+# he had when the game server did not say), and the callback is called with the server.
+# Returns 1 when it asked. 0 when it did not, and the callback will not be called: while a log is imported, and for a
+# server the daemon cannot send commands to.
+#
+
+sub pings
+{
+    my ($server, $code) = @_;
+
+    my $p = _caller('pings');
+    Carp::croak("HLZ::pings(server => \\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    return 0 if $main::g_stdin || $p->{disabled};
+    return 0 unless Scalar::Util::blessed($server) && $server->can('rcon_getplayers_later');
+
+    Scalar::Util::weaken(my $weak = $server);
+    my $asked = $server->rcon_getplayers_later(sub {
+        my (%listed) = @_;
+        return unless $weak;
+        foreach my $player (players($weak)) {
+            next if $player->{is_bot} || !defined $player->{uniqueid};
+            my $his = $listed{ $player->{uniqueid} };
+            $player->{ping} = $his->{Ping} + 0 if ref $his eq 'HASH' && defined $his->{Ping} && $his->{Ping} =~ /^\d+\z/ && $his->{Ping} > 0;
+        }
+        _call($p, "pings answer", $code, $weak);
+    });
+    return $asked ? 1 : 0;
+}
+
+
+#
+# bool HLZ::ask (object server, string command, code callback)
+# object HLZ::ask (object server, string command)
+#
+# Sends a console command to a game server and gives its answer to the callback, without the daemon waiting for it
+# (HLZ::rcon() waits when its answer is asked for). The callback is called with the server and the answer: the text
+# the game server wrote, undef when it wrote none (it did not answer in time, the connection was lost).
+# Returns 1 when it asked. 0 when it did not, and the callback will not be called: while a log is imported, and for a
+# server the daemon cannot send commands to.
+# Without a callback: a promise of the answer (a Mojo::Promise), to chain and to gather:
+#   HLZ::ask($server, 'bot_quota')->then(sub { my ($answer) = @_; ... });
+#   HLZ::Promise->all(map { HLZ::ask($server, $_) } qw(mp_timelimit mp_maxrounds))->then(sub { my ($time, $rounds) = map { $_->[0] } @_; ... });
+# It is resolved with undef when there is no answer (and when it could not be asked), never rejected. What is given to
+# then(), catch() and finally() runs as the code of the plugin does everywhere else: an error in it is caught and
+# printed under its name, and the chain goes on with nothing.
+#
+
+sub ask
+{
+    my ($server, $command, $code) = @_;
+
+    my $p = _caller('ask');
+    my $can = !$main::g_stdin && !$p->{disabled}
+        && Scalar::Util::blessed($server) && $server->can('dorcon_later') && defined $command && !ref $command && $command =~ /\S/;
+    if (@_ < 3) {
+        my $promise = HLZ::Promise->new;
+        $promise->{hlz_plugin} = $p;
+        $promise->resolve(undef) unless $can && $server->dorcon_later($command, sub { $promise->resolve($_[0]) });
+        return $promise;
+    }
+    Carp::croak("HLZ::ask(server, command => \\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    return 0 unless $can;
+
+    Scalar::Util::weaken(my $weak = $server);
+    my $asked = $server->dorcon_later($command, sub {
+        my ($answer) = @_;
+        _call($p, "rcon answer", $code, $weak, $answer) if $weak;
+    });
+    return $asked ? 1 : 0;
+}
+
+
+#
+# void HLZ::give_points (object player, number points)
+#
+# Gives ranking points to a player who is on a server, or takes them (a negative number), the way the daemon
+# rewards an action: his skill and the skill of his session. The plugins are not told (no hook is fired).
+#
+
+sub give_points
+{
+    my ($player, $points) = @_;
+    return unless Scalar::Util::blessed($player) && Scalar::Util::looks_like_number($points) && $points != 0;
+    # The time of the player's last event is left alone: this is not something he did
+    $player->increment("skill", $points, 1);
+    $player->increment("session_skill", $points, 1);
+    $player->updateDB();
+    return;
+}
+
+
+#
+# bool HLZ::player_action (object player, string code[, hash options])
+# bool HLZ::player_action (object server, int playerid, string code[, hash options])
+#
+# Writes that a player did an action of the plugin, the way the daemon writes an action of the log: it is with his
+# actions on his page and on the pages of the actions, and the award of the game that counts it gives it each day to
+# the player who did it most (Plyr Action Awards, hlstats-awards.pl). By his player object, or by his playerid and the
+# server he did it on (he left). Not a bot. Its time is the one of the line being handled.
+#   - code: lower-case letters, digits and _, 64 at most ("kast_mvp"), the same in every game.
+#   - The first time in a game, the action is added to its actions (Game Settings > Actions), named name => 'KAST MVP'
+#     (its code when there is no name). With award => 'KAST MVP', an award that counts it is added with it, verb =>
+#     what it counts ('MVPs'). They are the admin's then, like the others: he renames them or takes them off, and they
+#     are not added again.
+#   - points => what the plugin gave the player for it (HLZ::give_points), written with it. It gives none itself: the
+#     reward an admin sets on the action is not given.
+#   - The plugins are not told (no hook is fired).
+# Returns 1 when it was written; 0 for a bot, a player of no known server, an action that cannot be added.
+#
+
+sub player_action
+{
+    my ($who, @rest) = @_;
+
+    my $p = _caller('player_action');
+    my ($server, $playerid);
+    if (Scalar::Util::blessed($who) && ref $who->{srv_players} eq 'HASH') {
+        ($server, $playerid) = ($who, shift @rest);
+    } elsif (Scalar::Util::blessed($who)) {
+        return 0 if $who->{is_bot};
+        ($server, $playerid) = (server($who->{server}), $who->{playerid});
+    }
+    my ($code, %opt) = @rest;
+    Carp::croak("HLZ::player_action(player, code): the code is lower-case letters, digits and _, 64 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,63}\z/;
+    return 0 if $p->{disabled};
+    return 0 unless $server && defined $playerid && !ref $playerid && $playerid =~ /^[1-9]\d{0,9}\z/;
+    my $addr = _addr_of($server) or return 0;
+    my $game = $server->{game};
+    my $known = defined $game ? $main::g_games{$game} : undef or return 0;
+    my $action = $known->{actions}{$code} || _plugin_action($p, $known, $game, $code, %opt) or return 0;
+
+    my $points = $opt{points};
+    $points = defined $points && !ref $points && Scalar::Util::looks_like_number($points) ? int($points + ($points < 0 ? -0.5 : 0.5)) : 0;
+    {
+        # (an event is written with the server and the map of the line being handled)
+        local $main::s_addr = $addr;
+        main::recordEvent("PlayerActions", 0, $playerid, $action->{id}, $points, undef, undef, undef);
+    }
+    main::counter_add('action', $game, $code, 1);
+    return 1;
+}
+
+
+#
+# bool HLZ::add_action (string game, string code[, hash options])
+#
+# Adds an action of the plugin to a game before a player does it, with its award: the award is on the award pages of
+# the game from the start, with no winner yet, and in its Plyr Action Awards. HLZ::player_action adds them the first
+# time a player does it; this is for a plugin whose award should be there sooner (KAST: each game it is counted for).
+# The same code and options (name, award, verb), added the same way, once: an action the game has is not touched,
+# and its award is not added again.
+#   - game: the code of a game of the database (hlstats_Games).
+# Returns 1 when the game has the action (added now or before); 0 for a game that is not there, an action that cannot
+# be added.
+#
+
+sub add_action
+{
+    my ($game, $code, %opt) = @_;
+
+    my $p = _caller('add_action');
+    Carp::croak("HLZ::add_action(game, code): the game is the code of a game")
+        unless defined $game && !ref $game && $game =~ /^[A-Za-z0-9_.-]{1,32}\z/;
+    Carp::croak("HLZ::add_action(game, code): the code is lower-case letters, digits and _, 64 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,63}\z/;
+    return 0 if $p->{disabled};
+    # (the game object is there while a server of the game is loaded: it read the actions of the game then)
+    my $known = $main::g_games{$game};
+    return 1 if $known && $known->{actions}{$code};
+    return 0 unless _is_game($game);
+    return _plugin_action($p, $known, $game, $code, %opt) ? 1 : 0;
+}
+
+
+#
+# int HLZ::give_award (string game, string code, arrayref winners[, hash options])
+#
+# An award the plugin gives itself, when it decides (a season is over, a tournament has a winner): not one counted
+# each day. hlstats-awards.pl leaves it alone, and the Daily Awards do not show it.
+#   - winners: [playerid, count] for each player who gets it. It goes with his awards (his page, the ribbons) for the
+#     day of time => (unix seconds, now by default; the day on the clock of the daemon), with the count and the verb
+#     of the award: "2150 ELO". The first one holds it (Global Awards) until the plugin gives it again. No winner:
+#     nobody holds it any more.
+#   - Given again for the same day, the winners of that day are the ones of the last call.
+#   - The first time in a game, the award is added to its awards, named name => 'ELO Gold' (its code when there is no
+#     name), verb => what the count is ('ELO'). The admin renames it or takes it off (Plugin Awards); one he took off
+#     comes back the next time it is given, so a plugin that gives awards has a setting to stop giving them.
+#   - code: lower-case letters, digits and _, 64 at most, the same in every game. A plugin has its own: 'elo_1'.
+# Returns how many winners were written.
+#
+
+sub give_award
+{
+    my ($game, $code, $winners, %opt) = @_;
+
+    my $p = _caller('give_award');
+    Carp::croak("HLZ::give_award(game, code, winners): the game is the code of a game")
+        unless defined $game && !ref $game && $game =~ /^[A-Za-z0-9_.-]{1,32}\z/;
+    Carp::croak("HLZ::give_award(game, code, winners): the code is lower-case letters, digits and _, 64 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,63}\z/;
+    Carp::croak("HLZ::give_award(game, code, winners): the winners are a list, [[playerid, count], ...]") unless ref $winners eq 'ARRAY';
+    return 0 if $p->{disabled};
+    my $time = $opt{time};
+    $time = defined $time && !ref $time && $time =~ /^\d{1,10}\z/ && $time > 0 ? $time + 0 : _now();
+
+    # Each player once, with his count (a whole number, 0 at least)
+    my (@won, %seen);
+    foreach my $winner (@$winners) {
+        next unless ref $winner eq 'ARRAY' && defined $winner->[0] && !ref $winner->[0] && $winner->[0] =~ /^[1-9]\d{0,9}\z/;
+        next if $seen{ $winner->[0] + 0 }++;
+        my $count = $winner->[1];
+        $count = defined $count && !ref $count && Scalar::Util::looks_like_number($count) && $count > 0 ? int($count + 0.5) : 0;
+        push @won, [ $winner->[0] + 0, $count ];
+    }
+
+    my $id = _award_id('Z', $game, $code);
+    if (!$id) {
+        return 0 unless @won;    # (nobody holds an award the game does not have)
+        $id = _new_award($p, 'Z', $game, $code, %opt) or return 0;
+    }
+
+    # (the day on the clock of the daemon, as the plugins count their days)
+    my $day = POSIX::strftime('%Y-%m-%d', localtime($time));
+    main::exec_now("DELETE FROM hlstats_Players_Awards WHERE awardId = ? AND awardTime = ?", $id, $day);
+    my $written = 0;
+    foreach my $won (@won) {
+        my $rows = main::exec_now("INSERT IGNORE INTO hlstats_Players_Awards (awardTime, awardId, playerId, count, game) VALUES (?, ?, ?, ?, ?)",
+            $day, $id, $won->[0], $won->[1], $game);
+        $written++ if $rows && $rows > 0;
+    }
+    main::exec_now("UPDATE hlstats_Awards SET g_winner_id = ?, g_winner_count = ? WHERE awardId = ?",
+        @won ? @{ $won[0] } : (undef, undef), $id);
+    return $written;
+}
+
+
+#
+# bool HLZ::add_award (string game, string code[, hash options])
+#
+# Adds an award the plugin gives itself (HLZ::give_award) to a game before it is first given: it is on the Global
+# Awards page of the game from the start, with nobody holding it yet, and in its Plugin Awards. HLZ::give_award adds
+# it the first time it has a winner; this is for a plugin whose awards should be there sooner (ELO: the awards of a
+# season, in each game it rates). The same code and options (name, verb), added the same way. An award the game has is
+# not touched. One the admin took off is added again, as HLZ::give_award adds it again: the setting of the plugin that
+# stops giving its awards stops adding them too.
+#   - game: the code of a game of the database (hlstats_Games).
+# Returns 1 when the game has the award (added now or before); 0 for a game that is not there, an award that cannot be
+# added.
+#
+
+sub add_award
+{
+    my ($game, $code, %opt) = @_;
+
+    my $p = _caller('add_award');
+    Carp::croak("HLZ::add_award(game, code): the game is the code of a game")
+        unless defined $game && !ref $game && $game =~ /^[A-Za-z0-9_.-]{1,32}\z/;
+    Carp::croak("HLZ::add_award(game, code): the code is lower-case letters, digits and _, 64 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,63}\z/;
+    return 0 if $p->{disabled};
+    return 1 if _award_id('Z', $game, $code);
+    return 0 unless _is_game($game);
+    return _new_award($p, 'Z', $game, $code, %opt) ? 1 : 0;
+}
+
+
+#
+# bool HLZ::daily_award (string game, string code, hash options)
+# void HLZ::daily_award_off (string code)
+#
+# A daily award the plugin counts from its own tables. Each day hlstats-awards.pl gives it to the player its query
+# puts first, as it gives the awards it counts from the log: on the Daily Awards page, with the awards of the player,
+# and in the ribbons that count it (HLZ::add_ribbon). The Global Awards page shows who leads since the start. The
+# plugin adds it to each game it counts it for (KAST: KAST Assists, in each game KAST is counted on).
+#   - day => the query of a day: the players, the best first, with their count.
+#       SELECT playerId, SUM(assists) AS n FROM hlstats_Kast_Daily WHERE game = :game AND day BETWEEN :first AND :last
+#       GROUP BY playerId ORDER BY n DESC LIMIT 10
+#     :game is the code of the game, :first and :last the days counted ('2026-12-02': yesterday, or the last days of
+#     hlstats-awards.pl --numdays). The first player it lists who is on the rankings of the game (not hidden, seen on a
+#     server), with a count above 0, wins. The count is a whole number (rounded).
+#   - total => the same since the start, with :game: who leads on the Global Awards page. Without it, nobody does.
+#   - name => 'KAST Assists' (its code when there is no name), verb => what the count is ('assists'): written when the
+#     award is added to the game. It is the admin's then (Plugin Awards): he renames it or takes it off. One he took
+#     off is added again when HLstatsZ starts again, as an award the plugin gives itself (HLZ::add_award): a plugin
+#     that counts daily awards has a setting to stop counting them.
+#   - A query is one SELECT, that reads: no ; and no ?. The same in every game (:game says which): they are kept with
+#     the settings of the plugin, under award.<code>.day and award.<code>.total, where hlstats-awards.pl reads them.
+#     It runs them while the plugin is switched on (Manage Plugins); a query that fails there is printed, and nobody
+#     gets the award that day. Given again with other queries (a setting of the plugin changed), the new ones are kept.
+#   - daily_award_off: nobody gets the award any more, in any game: its queries are dropped. It stays on the award
+#     pages, with the days it was won, as long as the admin leaves it there.
+#   - code: lower-case letters, digits and _, 48 at most, the same in every game. A plugin has its own: 'kast_assists'.
+#   - game: the code of a game of the database (hlstats_Games).
+# Returns 1 when the game has the award (added now or before); 0 for a game that is not there, an award that cannot be
+# added.
+#
+
+sub daily_award
+{
+    my ($game, $code, %opt) = @_;
+
+    my $p = _caller('daily_award');
+    Carp::croak("HLZ::daily_award(game, code): the game is the code of a game")
+        unless defined $game && !ref $game && $game =~ /^[A-Za-z0-9_.-]{1,32}\z/;
+    Carp::croak("HLZ::daily_award(game, code): the code is lower-case letters, digits and _, 48 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,47}\z/;
+    foreach my $which (qw(day total)) {
+        next if $which eq 'total' && !defined $opt{total};
+        my $problem = _award_query_problem($opt{$which});
+        Carp::croak("HLZ::daily_award(game, code, $which => query): $problem") if $problem;
+    }
+    return 0 if $p->{disabled};
+
+    # Its queries, for hlstats-awards.pl: written when they are not the ones written last
+    my $queries = join("\0", $opt{day}, defined $opt{total} ? $opt{total} : '');
+    if (!defined $p->{queries}{$code} || $p->{queries}{$code} ne $queries) {
+        _keep_award_queries($p, $code, day => $opt{day}, total => $opt{total}) or return 0;
+        $p->{queries}{$code} = $queries;
+    }
+
+    return 1 if $p->{added}{"award $game $code"};
+    if (!_award_id('D', $game, $code)) {
+        return 0 unless _is_game($game);
+        _new_award($p, 'D', $game, $code, %opt) or return 0;
+    }
+    $p->{added}{"award $game $code"} = 1;
+    return 1;
+}
+
+sub daily_award_off
+{
+    my ($code) = @_;
+
+    my $p = _caller('daily_award_off');
+    Carp::croak("HLZ::daily_award_off(code): the code is lower-case letters, digits and _, 48 at most")
+        unless defined $code && !ref $code && $code =~ /^[a-z][a-z0-9_]{0,47}\z/;
+    return if $p->{disabled};
+    # ('' : dropped already)
+    return if defined $p->{queries}{$code} && $p->{queries}{$code} eq '';
+    _keep_award_queries($p, $code) or return;
+    $p->{queries}{$code} = '';
+    return;
+}
+
+
+#
+# bool HLZ::add_ribbon (string game, string award, int count[, hash options])
+#
+# A ribbon of the game for the players who won an award of the plugin so many times (one of its daily awards, the
+# award of one of its actions): each day hlstats-awards.pl gives it to those who have (the Ribbons page, and the page
+# of each of them). Added once, as an award: it is the admin's then (Ribbons): he renames it, gives it another picture
+# or takes it off. One he took off is added again when HLstatsZ starts again: a plugin that adds ribbons has a setting
+# to stop adding them.
+#   - award: the code of the award ('kast_mvp'): lower-case letters, digits and _, 50 at most. count: how many times
+#     it was won, 1 at least.
+#   - name => 'Gold KAST MVP' (50 characters at most; the code and the count when there is no name).
+#   - image => its picture, <award>_<count>.png by default: the file of that name in the folder ribbons/ of the side
+#     of the plugin on the website (kast/ribbons/kast_mvp_25.png), unless the game has its own
+#     (hlstatsimg/games/<game>/ribbons/). Letters, digits, - _ and ., 50 characters at most.
+#   - game: the code of a game of the database (hlstats_Games).
+# Returns 1 when the game has the ribbon (added now, or one for that award and count before); 0 for a game that is not
+# there, a ribbon that cannot be added.
+#
+
+sub add_ribbon
+{
+    my ($game, $award, $count, %opt) = @_;
+
+    my $p = _caller('add_ribbon');
+    Carp::croak("HLZ::add_ribbon(game, award, count): the game is the code of a game")
+        unless defined $game && !ref $game && $game =~ /^[A-Za-z0-9_.-]{1,32}\z/;
+    Carp::croak("HLZ::add_ribbon(game, award, count): the award is its code, lower-case letters, digits and _, 50 at most")
+        unless defined $award && !ref $award && $award =~ /^[a-z][a-z0-9_]{0,49}\z/;
+    Carp::croak("HLZ::add_ribbon(game, award, count): the count is a whole number, 1 at least")
+        unless defined $count && !ref $count && $count =~ /^[1-9]\d{0,8}\z/;
+    my $image = defined $opt{image} ? $opt{image} : "${award}_$count.png";
+    Carp::croak("HLZ::add_ribbon(game, award, count, image => '$image'): the image is the name of a file: letters, digits, - _ and ., 50 characters at most")
+        unless !ref $image && $image =~ /^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,49}\z/;
+    return 0 if $p->{disabled};
+    return 1 if $p->{added}{"ribbon $game $award $count"};
+    return 0 unless _is_game($game);
+
+    my $name  = substr(_text($opt{name}, "$award $count"), 0, 50);
+    # (one of that award and count is there already: the admin's, left as it is)
+    my $added = main::exec_now("
+        INSERT IGNORE INTO hlstats_Ribbons (awardCode, awardCount, special, game, image, ribbonName) VALUES (?, ?, 0, ?, ?, ?)
+    ", $award, $count, $game, $image, $name);
+    return 0 unless defined $added;
+    _report("$p->{name}: the ribbon $name is added to the ribbons of $game") if $added > 0;
+    $p->{added}{"ribbon $game $award $count"} = 1;
+    return 1;
+}
+
+
+#
+# void HLZ::ranking_off (object server[, number seconds])
+# void HLZ::ranking_on (object server)
+# bool HLZ::ranking_is_off ([object server])
+#
+# The ranking of a game server, switched off while the plugin has something of its own going on there (a training
+# against bots, a warm-up), and on again when it is over. While it is off the daemon counts nothing of what happens
+# on that server, as when it has too few players: no points, no kills, no deaths, no actions. The hooks of what the
+# game server logged are fired all the same (kill, player_action...); those of what the daemon counted are not: it
+# counts nothing.
+#   - ranking_off(server): until the plugin calls ranking_on(server).
+#   - ranking_off(server, seconds): for so many seconds at most; then it is on again by itself. Called again, the
+#     seconds start again. For a plugin that hears of its game server every minute or so: it asks for a few minutes
+#     each time, and a game server that tells nothing any more (it crashed, its plugin was taken off) has its
+#     ranking back.
+#   - Each plugin switches for itself, and the ranking is on when no plugin has it off. A plugin that is switched off
+#     (too many errors) has given it back, and a game server the daemon lets go of comes back with its ranking on.
+#   - ranking_is_off: a plugin has it off right now, on that server (by default the one of the line being handled).
+#   - The players are not told: the plugin says what it is doing. A kill is told to them with the points of the
+#     plugin (HLZ::kill_points), or with "0 points".
+#
+
+sub ranking_off
+{
+    my ($server, $seconds) = @_;
+
+    my $p = _caller('ranking_off');
+    Carp::croak("HLZ::ranking_off(server, seconds): seconds is a number, 1 at least")
+        if defined $seconds && !(Scalar::Util::looks_like_number($seconds) && $seconds >= 1);
+    return unless Scalar::Util::blessed($server) && !$p->{disabled};
+
+    ranking_held($server);    # (what was asked for a time that is over is taken off first)
+    _report_at($server, "$p->{name}: the ranking is off" . (defined $seconds ? " (for $seconds seconds, unless it asks again)" : ""))
+        unless exists $server->{ranking_off}{ $p->{name} };
+    $server->{ranking_off}{ $p->{name} } = defined $seconds ? _now() + $seconds : 0;
+    return;
+}
+
+sub ranking_on
+{
+    my ($server) = @_;
+
+    my $p = _caller('ranking_on');
+    return unless Scalar::Util::blessed($server) && ref $server->{ranking_off} eq 'HASH';
+    _ranking_back($server, $p->{name});
+    return;
+}
+
+sub ranking_is_off
+{
+    my ($server) = @_;
+    $server = server() unless defined $server;
+    return 0 unless Scalar::Util::blessed($server) && $server->{ranking_off};
+    my @plugins = ranking_held($server);
+    return @plugins ? 1 : 0;
+}
+
+
+#
+# string HLZ::not_counted ([object server[, object player...]])
+#
+# Why the daemon counts nothing of what the players do on a server right now, '' when it counts. The rule of the
+# ranking, for a plugin that counts something of its own from a hook of what the game server logged (kill,
+# player_action, line...): those are fired whatever the daemon does with the line.
+#   'plugin'       a plugin has the ranking of the server off (HLZ::ranking_off())
+#   'players'      it has fewer players than its MinPlayers (in a team; bots only where they count)
+#   'bots'         its players have nobody but bots against them, and it ignores bots (IgnoreBots)
+#   'bonus_round'  a round is over and the next one has not started, on a server that ignores that time
+#                  (BonusRoundIgnore)
+#   'bot'          with players: one of them is a bot, on a server that ignores bots
+# In that order: the first three say that nothing of the server counts for now, the last two that this moment or
+# this kill does not. By default the server of the line being handled. For any server, from a timer too: the bonus
+# round of a server is then as its last line left it.
+#
+
+sub not_counted
+{
+    my ($server, @players) = @_;
+    $server = server() unless defined $server;
+    return '' unless Scalar::Util::blessed($server);
+
+    my $why = main::rankingOff($server);
+    return 'plugin'  if $why =~ /^PLUGIN /;
+    return 'players' if $why eq 'NOTMINPLAYERS';
+    return 'bots'    if $why eq 'NOOPPONENT';
+    return 'bonus_round' if main::checkBonusRound($server);
+    return 'bot' if ($server->{ignore_bots} || 0) == 1 && grep { Scalar::Util::blessed($_) && $_->{is_bot} } @players;
+    return '';
+}
+
+
+#
+# void HLZ::min_players (object server, int players)
+# void HLZ::min_players (object server)
+#
+# MinPlayers of a server, for as long as a plugin says. With fewer players in a team the daemon counts nothing on a
+# server (HLZ::not_counted(): 'players'); a plugin that brings its own players has it count whatever their number (a
+# match of one against one, on a server that needs six): HLZ::min_players($server, 0) as it starts,
+# HLZ::min_players($server) when it is over, and the server has its own MinPlayers again.
+#   - Each plugin asks for itself, and the server has the lowest number asked while several plugins do.
+#   - A plugin that is switched off (too many errors) has given it back, and a game server the daemon lets go of comes
+#     back with its own: a plugin that still needs it asks again (the hook server_up).
+#   - It is said in the output of the daemon, under PLUGIN, when it changes.
+#
+
+sub min_players
+{
+    my ($server, $players) = @_;
+
+    my $p = _caller('min_players');
+    Carp::croak("HLZ::min_players(server, players): players is a whole number, 0 or more")
+        if defined $players && (ref $players || $players !~ /^\d{1,5}\z/);
+    return unless Scalar::Util::blessed($server);
+    return _min_players_back($server, $p->{name}) unless defined $players;
+    return if $p->{disabled};
+
+    # (the MinPlayers of the server itself is kept the first time: what it has again when no plugin asks any more)
+    $server->{min_players} = { own => $server->{minplayers}, by => {} } unless ref $server->{min_players} eq 'HASH';
+    my $held = $server->{min_players};
+    my $was  = $held->{by}{ $p->{name} };
+    $held->{by}{ $p->{name} } = $players + 0;
+    _min_players($server);
+    # (said when it changes what the plugin asks; the lowest number asked is what the server has)
+    my $is = $server->{minplayers};
+    _report_at($server, "$p->{name}: MinPlayers is $is for now" . ($is != $players ? ": it asked for $players, another plugin for less" : "") . " (its own: $held->{own})")
+        unless defined $was && $was == $players;
+    return;
+}
+
+# A plugin does not ask for a MinPlayers of a server any more (HLZ::min_players(server), and a plugin switched off)
+sub _min_players_back
+{
+    my ($server, $name) = @_;
+    my $held = $server->{min_players};
+    return unless ref $held eq 'HASH' && exists $held->{by}{$name};
+    delete $held->{by}{$name};
+    _min_players($server);
+    _report_at($server, "$name: MinPlayers is " . ($server->{min_players} ? "$server->{minplayers} (another plugin asks)" : "its own again ($server->{minplayers})"));
+    return;
+}
+
+# MinPlayers of a server as the plugins ask: the lowest number asked; its own, and nothing kept, when none asks
+sub _min_players
+{
+    my ($server) = @_;
+    my $held = $server->{min_players};
+    my ($lowest) = sort { $a <=> $b } values %{ $held->{by} };
+    if (defined $lowest) {
+        $server->{minplayers} = $lowest;
+    } else {
+        $server->{minplayers} = $held->{own};
+        delete $server->{min_players};
+    }
+    return;
+}
+
+
+#
+# void HLZ::keep_name (object server[, bool keep])
+#
+# The name of a server stays as it is while its game server goes by another one. Where the daemon takes the name of
+# the game server as the name of the server (UpdateHostname in its settings), a plugin that has the game server
+# renamed for a time (a match names it after itself) keeps the name the server had: HLZ::keep_name($server) as it
+# starts, HLZ::keep_name($server, 0) when it is over. Each plugin for itself: the name is kept while one plugin keeps
+# it. A plugin that is switched off keeps none, and a game server the daemon lets go of comes back with nothing kept:
+# a plugin that still needs it asks again (the hook server_up).
+#
+
+sub keep_name
+{
+    my ($server, $keep) = @_;
+
+    my $p = _caller('keep_name');
+    return unless Scalar::Util::blessed($server);
+    return _name_back($server, $p->{name}) unless @_ < 2 || $keep;
+    return if $p->{disabled};
+
+    $server->{keep_name} = {} unless ref $server->{keep_name} eq 'HASH';
+    $server->{keep_name}{ $p->{name} } = 1;
+    return;
+}
+
+# A plugin does not keep the name of a server any more. The last one: the server does not carry {keep_name}, which is
+# all the daemon looks at when it reads the name of the game server (HLstats_Server::set_status).
+sub _name_back
+{
+    my ($server, $name) = @_;
+    my $kept = $server->{keep_name};
+    return unless ref $kept eq 'HASH';
+    delete $kept->{$name};
+    delete $server->{keep_name} unless %$kept;
+    return;
+}
+
+
+#
+# void HLZ::kill_points (number points, string name[, number victim_points])
+# void HLZ::kill_points (undef, string name)
+#
+# What the players are told a kill is worth. It is called from a "kill" hook, for the kill of that hook:
+#   - HLZ::kill_points(3, 'training points'): the points of the plugin for a kill the daemon does not count (a bot
+#     on a server that ignores bots, not enough players). The players read "got 3 training points for killing"
+#     where they would read "got 0 points for killing". A kill the daemon counts is told with its own points.
+#     victim_points: what the kill does to the points of the victim, when it is not just the opposite (-2 for two
+#     points lost): told after the points, as the daemon does for its own, "got 0 training points [-2] for killing".
+#   - HLZ::kill_points(undef, 'match points'): a name for the points of the daemon, for a kill it counts: "got 5
+#     match points for killing". A kill it does not count is told as "0 points", as always.
+# Only what the players read changes: the daemon counts what it counted. When several plugins call it for the same
+# kill, the last one is the one told. The name: letters, digits, spaces, _ and -, 32 at most.
+#
+
+sub kill_points
+{
+    my ($points, $name, $victim) = @_;
+    return unless defined $firing && $firing eq 'kill';
+    return unless defined $name && !ref $name;
+    $name =~ s/[^A-Za-z0-9 _\-]//g;    # it goes in a line of chat
+    $name =~ s/^ +| +$//g;
+    return unless length $name && length $name <= 32;
+    if (defined $points) {
+        return unless !ref $points && Scalar::Util::looks_like_number($points);
+        $points = int($points + ($points < 0 ? -0.5 : 0.5));
+    }
+    if (defined $points && defined $victim) {
+        return unless !ref $victim && Scalar::Util::looks_like_number($victim);
+        $victim = int($victim + ($victim < 0 ? -0.5 : 0.5));
+    } else {
+        undef $victim;
+    }
+    $kill_points = [$points, $name, $victim];
+    return;
+}
+
+
+#
+# void HLZ::kill_score (number points, string name, number killer_score, number victim_score)
+#
+# What the players are told of a kill, in a score of the plugin's own: HLZ::kill_score(1, 'match point', 23, 2) and
+# they read "Ann (23) got 1 match point for killing Bob (2)", the two scores after the kill where they would read
+# their points of the ranking. It is called from a "kill" hook, for the kill of that hook (a match, a duel...).
+#   - For every kill, counted by the daemon or not: the daemon counts what it counts, as always, and the players
+#     read only the score of the plugin (no reason why a kill is not counted). What plugins add to the line of a kill
+#     the daemon counts (HLZ::kill_note) is added to it.
+#   - Not for a kill of a team mate: the plugin knows the sides of its score and does not call it then. One the
+#     daemon takes for a team kill is told as a team kill, as always.
+# When several plugins call it, or HLZ::kill_points, for the same kill, the last one is the one told. The name:
+# letters, digits, spaces, _ and -, 32 at most.
+#
+
+sub kill_score
+{
+    my ($points, $name, $mine, $theirs) = @_;
+    return unless defined $firing && $firing eq 'kill';
+    return unless defined $name && !ref $name;
+    $name =~ s/[^A-Za-z0-9 _\-]//g;    # it goes in a line of chat
+    $name =~ s/^ +| +$//g;
+    return unless length $name && length $name <= 32;
+    foreach my $number ($points, $mine, $theirs) {
+        return unless defined $number && !ref $number && Scalar::Util::looks_like_number($number);
+        $number = int($number + ($number < 0 ? -0.5 : 0.5));
+    }
+    $kill_points = [$points, $name, undef, $mine, $theirs];
+    return;
+}
+
+
+#
+# void HLZ::kill_note (string text)
+#
+# Something a plugin adds to what the players are told of a kill the daemon counts: what the kill did to a rating of
+# its own, a streak. It is called from a "kill" hook, for the kill of that hook: HLZ::kill_note('ELO +12') and the
+# players read "got 5 points for killing Bob (995) (ELO +12)". The points of the daemon are told and counted as
+# always: the note comes after them.
+#   - It is for a kill the daemon counts. The line of one it does not count has its reason, or the points of a
+#     plugin (HLZ::kill_points): no note is added to it. So a plugin with something of its own for the kills that
+#     count says it in "kill" and counts it in "kill_counted", which is fired for those only.
+#   - Several plugins: their notes follow each other, "(ELO +12, streak 5)", 48 characters in all.
+#   - The text: letters, digits, spaces and + - _ . , : /, 32 at most.
+#
+
+sub kill_note
+{
+    my ($text) = @_;
+    return unless defined $firing && $firing eq 'kill';
+    return unless defined $text && !ref $text;
+    $text =~ s/[^A-Za-z0-9 _+\-.,:\/]//g;    # it goes in a line of chat
+    $text =~ s/^ +| +$//g;
+    return unless length $text;
+    push @kill_notes, substr($text, 0, 32);
+    return;
+}
+
+
+#
+# void HLZ::announce (string event[, hash fields])
+#
+# Tells the other plugins that something happened in this one: a match is over, a tournament has a winner. They hear
+# it as a hook, the name of the plugin that tells, a dot, the event:
+#     HLZ::announce(end => (match => 12, winner => 1));          in Match.plib
+#     HLZ::on('Match.end' => sub { my ($e) = @_; ... });         in any other plugin
+#   - The event they get has the fields, and with them event ("Match.end"), plugin ("Match"), and server, addr and
+#     time as for every hook. A field of the same name takes their place: server => $server when it is not the one
+#     of the line being handled (a timer), server => undef when it is about no game server.
+#   - The daemon is not told, and does nothing with it: nothing is added to it for a new event of a plugin.
+#   - A plugin that asks for an event is called whatever the order the files are loaded in. Without the plugin that
+#     tells, it is never called.
+#   - An error in a plugin that listens is its own: it is printed under its name, and the one that tells goes on.
+# event: lower-case letters, digits and _, 32 at most.
+#
+
+sub announce
+{
+    my ($event, @fields) = @_;
+
+    my $p = _caller('announce');
+    Carp::croak("HLZ::announce(event => fields): the event is a name in lower case (letters, digits, _), 32 characters at most")
+        unless defined $event && !ref $event && $event =~ /^[a-z][a-z0-9_]{0,31}\z/;
+    Carp::croak("HLZ::announce(event => fields): the fields are names, each with its value") if @fields % 2;
+    return if $p->{disabled};
+    # (a plugin that tells when it is told, of another that does the same)
+    Carp::croak("HLZ::announce(): the plugins are telling each other in a circle ($p->{name}.$event)") if $announcing >= $MAX_ANNOUNCE;
+
+    local $announcing = $announcing + 1;
+    fire("$p->{name}.$event", plugin => $p->{name}, @fields);
+    return;
+}
+
+
+#
+# list HLZ::kill_told ()
+#
+# For the daemon, right after it fired "kill": what a plugin said that kill is worth to the players
+# (HLZ::kill_points, HLZ::kill_score): the points (undef when it gave a name only), the name, the points of the
+# victim (undef when it gave none), then the score of the killer and of the victim (undef but from HLZ::kill_score).
+# Nothing when no plugin said anything, which is always the case without plugins.
+#
+
+sub kill_told
+{
+    my $said = $kill_points or return;
+    undef $kill_points;
+    return @$said;
+}
+
+
+#
+# string HLZ::kill_noted ()
+#
+# For the daemon, right after it fired "kill": what the plugins add to the line of that kill, when the daemon counts
+# it (HLZ::kill_note). "" when none did, which is always the case without plugins.
+#
+
+sub kill_noted
+{
+    return "" unless @kill_notes;
+    my $text = substr(join(", ", @kill_notes), 0, 48);
+    @kill_notes = ();
+    $text =~ s/[, ]+$//;
+    return $text;
+}
+
+
+#
+# list HLZ::ranking_held (object server)
+#
+# For the daemon (rankingOff), when the server carries {ranking_off}: the names of the plugins that have its ranking
+# off right now (HLZ::ranking_off). The ones that asked for a time that is over are taken off first. None: the
+# server does not carry {ranking_off} any more, and the daemon counts.
+#
+
+sub ranking_held
+{
+    my ($server) = @_;
+    my $off = $server->{ranking_off};
+    return () unless ref $off eq 'HASH';
+
+    my $now;
+    foreach my $name (keys %$off) {
+        my $until = $off->{$name} or next;    # 0: until its ranking_on
+        $now //= _now();
+        _ranking_back($server, $name, "the time it asked for is over") if $now >= $until;
+    }
+    return () unless $server->{ranking_off};
+    my @plugins = sort keys %$off;
+    return @plugins;
+}
+
+
+#
+# list   HLZ::hooks ()
+# bool   HLZ::has_hook (string hook)
+# list   HLZ::plugins ()
+# string HLZ::daemon_version ()
+#
+# The hooks this daemon has. The plugins that are loaded: name, version, author, description, url, file, disabled,
+# dbversion (the step of HLZ::db_update() its tables are at).
+#
+
+sub hooks    { my @hooks = sort keys %HOOKS; return @hooks }
+sub has_hook { return defined $_[0] && $HOOKS{ $_[0] } ? 1 : 0 }
+
+sub plugins
+{
+    return map { my $p = $_; +{ map { $_ => $p->{$_} } qw(name site version author description url file disabled dbversion) } } @plugins;
+}
+
+sub daemon_version { return $main::g_version }
+
+
+##
+## For the daemon
+##
+
+#
+# void HLZ::load_plugins (string directory)
+#
+# Loads every *.plib of the directory, in the order of their names. Once, when the daemon starts: its database is
+# connected and its configuration read. A file that cannot be loaded is printed and left out.
+#
+
+sub load_plugins
+{
+    my ($dir) = @_;
+    return if $loaded++;
+
+    if (defined $main::g_plugins && $main::g_plugins eq '0') {
+        _report("Plugins are switched off (Plugins 0 in hlstats.conf)");
+        return;
+    }
+    return unless defined $dir && -d $dir;
+
+    opendir(my $dh, $dir) or return;
+    my @files = sort { lc($a) cmp lc($b) } grep { /^[A-Za-z0-9][\w .-]*\.plib$/ && -f "$dir/$_" } readdir($dh);
+    closedir($dh);
+
+    _load($dir, $_) foreach @files;
+
+    # A plugin that asked for what another one tells, and that one is not there: said once, it is no error
+    foreach my $hook (sort grep { !$HOOKS{$_} } keys %listeners) {
+        my ($name) = $hook =~ /^(.+)\.[^.]+\z/;
+        next if $plugins{$name};
+        my %asked = map { $_->[0]{name} => 1 } @{ $listeners{$hook} };
+        _report(join(", ", sort keys %asked) . ": asked for $hook, and no plugin \"$name\" is loaded: it is never fired");
+    }
+    _report("Plugin API " . API_VERSION . ", " . scalar(@plugins) . " of " . scalar(@files) . " plugin(s) loaded from $dir")
+        if @files;
+
+    # That they are running, for the website: now, then every minute
+    if (@plugins && !$main::g_stdin) {
+        _heartbeat();
+        Mojo::IOLoop->recurring(60 => sub { local $@; eval { _heartbeat(); 1 } or _report("the plugins could not say they are running: $@", 1) });
+    }
+}
+
+sub _load
+{
+    my ($dir, $file) = @_;
+
+    my $path = "$dir/$file";
+    $path = "./$path" unless $path =~ m{^(?:[/\\]|\.{1,2}[/\\]|[A-Za-z]:)};    # do "x/y" would look in @INC
+    my $p = { name => $file, file => $path, loading => 1, hooks => 0, timers => {}, errors => [] };
+
+    my $err;
+    {
+        local $current = $p;
+        local $@;
+        if (!-r $path) {
+            $err = "the file cannot be read";
+        } else {
+            package main;    # a plugin file starts in the package of the daemon, as its own .plib files do
+            do $path;
+            $err = "$@" if $@;
+        }
+    }
+    $err = "it does not start with HLZ::plugin(name => ..., version => ..., api => 1)" if !$err && !$p->{declared};
+    delete $p->{loading};
+
+    if ($err) {
+        _forget($p);
+        $err =~ s/\s+\z//;
+        $err =~ s/\s*\n\s*/; /g;
+        _report("$file is not loaded: $err", 1);
+        return;
+    }
+
+    $plugins{ $p->{name} } = $p;
+    push @plugins, $p;
+    _declare($p, 1);
+    _report("$p->{name}" . (length $p->{version} ? " $p->{version}" : '') . " loaded ($file: $p->{hooks} hook(s), "
+        . scalar(keys %{ $p->{timers} }) . " timer(s))");
+}
+
+
+#
+# void HLZ::fire (string hook, hash fields)
+#
+# Tells the plugins that asked for the hook. They get one hash reference: the fields, and with them event (the name
+# of the hook), server (the game server of the line being handled), addr (its "ip:port") and time (when it happened:
+# the time in the log line while a log is imported). A field of the same name takes their place. Nobody asked:
+# nothing is done.
+#
+
+sub fire
+{
+    my $list = $listeners{ $_[0] } or return;
+    my $hook = shift;
+
+    my @event = (
+        event  => $hook,
+        server => server(),
+        addr   => $main::s_addr,
+        time   => $main::ev_unixtime,
+        @_,
+    );
+    local $firing = $hook;
+    if ($hook eq 'kill') {    # what a plugin says of a kill is for that kill only
+        undef $kill_points;
+        @kill_notes = ();
+    }
+    # Each plugin its own copy: what one changes in it, the next does not see
+    foreach my $listener (@$list) {
+        _call($listener->[0], "hook $hook", $listener->[1], { @event });
+    }
+    return;
+}
+
+
+##
+## Internals
+##
+
+# The plugin that calls HLZ::on(), HLZ::every() or HLZ::after(): from its file, after HLZ::plugin(), or from its code
+sub _caller
+{
+    my ($what) = @_;
+    my $p = $current;
+    Carp::croak("HLZ::$what() is for a plugin: a file in plugins/hlstatsz/") unless $p;
+    Carp::croak("HLZ::$what(): HLZ::plugin(name => ..., version => ..., api => 1) comes first") unless $p->{declared};
+    return $p;
+}
+
+sub _timer
+{
+    my ($kind, $seconds, $code) = @_;
+
+    my $what = $kind eq 'recurring' ? 'every' : 'after';
+    my $p    = _caller($what);
+    Carp::croak("HLZ::$what(seconds => \\&callback): the callback is a code reference") unless ref $code eq 'CODE';
+    Carp::croak("HLZ::$what(seconds => \\&callback): seconds is a number" . ($kind eq 'recurring' ? ", 1 at least" : ""))
+        unless Scalar::Util::looks_like_number($seconds) && $seconds >= ($kind eq 'recurring' ? 1 : 0);
+    return undef if $main::g_stdin || $p->{disabled};
+
+    my $id;
+    $id = Mojo::IOLoop->$kind($seconds => sub {
+        delete $p->{timers}{$id} if $kind eq 'timer';
+        _call($p, "timer", $code);
+    });
+    $p->{timers}{$id} = 1;
+    return $id;
+}
+
+# One call of a plugin. Whatever it does, the daemon goes on: with its own $@ and $_.
+sub _call
+{
+    my ($p, $what, $code, @args) = @_;
+    return if $p->{disabled};
+
+    local $current = $p;
+    local $@;
+    local $_;
+    my $started = Time::HiRes::time();
+    _failed($p, $what, $@) unless eval { $code->(@args); 1 };
+
+    my $took = Time::HiRes::time() - $started;
+    if ($took > $SLOW_CALL && $started - ($p->{slow_at} || 0) > $SLOW_EVERY) {
+        $p->{slow_at} = $started;
+        _report(sprintf("%s: %s took %.1f seconds, the daemon waited", $p->{name}, $what, $took), 1);
+    }
+}
+
+sub _failed
+{
+    my ($p, $what, $err) = @_;
+
+    $err = "it died" unless defined $err && length $err;
+    $err =~ s/\s+\z//;
+    $err =~ s/\s*\n\s*/; /g;
+    _report("$p->{name}: $what failed: $err", 1);
+
+    my $now = time();
+    @{ $p->{errors} } = ((grep { $_ > $now - $ERROR_WINDOW } @{ $p->{errors} }), $now);
+    return if @{ $p->{errors} } < $MAX_ERRORS || $p->{disabled};
+
+    $p->{disabled} = 1;
+    _forget($p);
+    _report("$p->{name} is switched off until HLstatsZ is started again: $MAX_ERRORS errors in $ERROR_WINDOW seconds", 1);
+    $p->{problem} = "switched off until HLstatsZ is started again: $MAX_ERRORS errors in $ERROR_WINDOW seconds (the output of the daemon says which)";
+    eval { _seen($p) unless $main::g_stdin; 1 };
+}
+
+# Takes the hooks and the timers of a plugin away
+sub _forget
+{
+    my ($p) = @_;
+
+    foreach my $hook (keys %listeners) {
+        # A new list: the one fire() is going through stays as it is
+        my @keep = grep { $_->[0] != $p } @{ $listeners{$hook} };
+        if (@keep) { $listeners{$hook} = \@keep } else { delete $listeners{$hook} }
+    }
+    Mojo::IOLoop->remove($_) foreach keys %{ $p->{timers} };
+    $p->{timers} = {};
+
+    # ... and gives back the ranking of the servers it had off, their MinPlayers and their name
+    foreach my $server (servers()) {
+        _ranking_back($server, $p->{name}) if ref $server->{ranking_off} eq 'HASH';
+        _min_players_back($server, $p->{name});
+        _name_back($server, $p->{name});
+    }
+}
+
+# A plugin does not have the ranking of a server off any more (why: something to add to the line that says so). The
+# last one: the server does not carry {ranking_off}, which is all the daemon looks at when no plugin asked.
+sub _ranking_back
+{
+    my ($server, $name, $why) = @_;
+    my $off = $server->{ranking_off};
+    return unless exists $off->{$name};
+    delete $off->{$name};
+    my @others = sort keys %$off;
+    delete $server->{ranking_off} unless @others;
+    _report_at($server, "$name: " . (@others ? "it does not have the ranking off any more (" . join(", ", @others) . " still has)" : "the ranking is on again")
+        . (defined $why ? " ($why)" : ""));
+}
+
+# The time it is: the one of the line being handled while a log is imported (there is no clock)
+sub _now
+{
+    return $main::g_stdin ? ($main::ev_unixtime || 0) : time();
+}
+
+# A line about the plugins. A problem is printed whatever the DebugLevel: on STDERR when the daemon prints nothing.
+sub _report
+{
+    my ($text, $problem) = @_;
+    if ($problem && !$main::g_stdin && !($main::g_debug > 0)) {
+        warn "HLstatsZ plugin: $text\n";
+        return;
+    }
+    main::printEvent("PLUGIN", $text, 1, "");
+}
+
+# A line about a plugin and a game server
+sub _report_at
+{
+    my ($server, $text) = @_;
+    main::printEvent("PLUGIN", $text, 1, "$server->{address}:$server->{port}");
+}
+
+# The address ("ip:port") the daemon keeps a game server under: the one the lines of the server come from
+sub _addr_of
+{
+    my ($server) = @_;
+    my $same = sub { my ($s) = @_; return ref $s && Scalar::Util::refaddr($s) == Scalar::Util::refaddr($server) };
+    my $addr = "$server->{address}:$server->{port}";
+    return $addr if $same->($main::g_servers{$addr});
+    foreach my $key (keys %main::g_servers) {
+        return $key if $same->($main::g_servers{$key});
+    }
+    return undef;
+}
+
+#
+# hashref _plugin_action (hashref plugin, object game, string game, string code, hash options)
+#
+# The action of a plugin in a game, the first time it is written there (HLZ::player_action) or added before
+# (HLZ::add_action): added to the actions of the game, with its award when it has one, and to what the daemon knows
+# of them (read from the database when a server of the game is loaded: no game object until then). undef when it
+# cannot be.
+#
+
+sub _plugin_action
+{
+    my ($p, $known, $game, $code, %opt) = @_;
+    my $name  = _text($opt{name}, $code);
+    my $added = main::exec_now("
+        INSERT IGNORE INTO hlstats_Actions (game, code, reward_player, reward_team, team, description, for_PlayerActions)
+        VALUES (?, ?, 0, 0, '', ?, '1')
+    ", $game, $code, $name);
+    # (what the daemon knows of an action, as HLstats_Game reads it: one that was there already is as the admin set it)
+    my $sth = main::query_now("
+        SELECT id, reward_player, reward_team, description, for_PlayerActions, for_PlayerPlayerActions, for_TeamActions, for_WorldActions
+        FROM hlstats_Actions WHERE game = ? AND code = ? AND team = ''
+    ", $game, $code) or return undef;
+    my ($id, $reward_player, $reward_team, $descr, @for) = $sth->fetchrow_array;
+    $sth->finish;
+    return undef unless $id;
+    # (its award comes with an action that was not there: the one an admin took off stays off)
+    if ($added && $added > 0) {
+        my $award = defined $opt{award} ? _text($opt{award}, $name) : undef;
+        main::exec_now("INSERT IGNORE INTO hlstats_Awards (awardType, game, code, name, verb) VALUES ('O', ?, ?, ?, ?)",
+            $game, $code, $award, _text($opt{verb}, '')) if defined $award;
+        _report("$p->{name}: the action $name is added to the actions of $game" . (defined $award ? ", with the award $award" : ''));
+    }
+    my %known = (id => $id, descr => $descr, reward_player => $reward_player, reward_team => $reward_team, team => '');
+    @known{qw(paction ppaction taction waction)} = @for;
+    $known->{actions}{$code} = \%known if $known;
+    return \%known;
+}
+
+# The id of an award of a plugin in a game, undef when the game does not have it. Its type: Z, the award the plugin
+# gives itself (HLZ::give_award); D, the daily award it counts (HLZ::daily_award).
+sub _award_id
+{
+    my ($type, $game, $code) = @_;
+    my $sth = main::query_now("SELECT awardId FROM hlstats_Awards WHERE game = ? AND awardType = ? AND code = ?", $game, $type, $code) or return undef;
+    my ($id) = $sth->fetchrow_array;
+    $sth->finish;
+    return $id;
+}
+
+# An award of a plugin, added to a game that does not have it (HLZ::give_award, HLZ::add_award, HLZ::daily_award): its
+# id, undef when it cannot be
+sub _new_award
+{
+    my ($p, $type, $game, $code, %opt) = @_;
+    main::exec_now("INSERT IGNORE INTO hlstats_Awards (awardType, game, code, name, verb) VALUES (?, ?, ?, ?, ?)",
+        $type, $game, $code, _text($opt{name}, $code), _text($opt{verb}, ''));
+    my $id = _award_id($type, $game, $code) or return undef;
+    _report("$p->{name}: the award " . _text($opt{name}, $code) . " is added to the awards of $game");
+    return $id;
+}
+
+# What keeps a query of a daily award from being one (HLZ::daily_award), '' when nothing does: one SELECT, that reads
+sub _award_query_problem
+{
+    my ($sql) = @_;
+    return "it is missing" unless defined $sql && !ref $sql && $sql =~ /\S/;
+    return "it is one SELECT" unless $sql =~ /^\s*SELECT\s/i;
+    return "it is one SELECT, with no ;" if $sql =~ /;/;
+    return "its values are :game, :first and :last, not ?" if $sql =~ /\?/;
+    return "it is 16,000 characters at most" if length $sql > 16000;
+    return '';
+}
+
+# Keeps the queries of a daily award of a plugin with its settings, for hlstats-awards.pl (HLZ::daily_award); none:
+# drops them (HLZ::daily_award_off). True when it is done.
+sub _keep_award_queries
+{
+    my ($p, $code, %query) = @_;
+    foreach my $which (qw(day total)) {
+        my $key  = "award.$code.$which";
+        my $done = defined $query{$which}
+            ? main::exec_now("INSERT INTO hlstats_Plugin_Settings (plugin, keyname, value) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value)",
+                $p->{site}, $key, $query{$which})
+            : main::exec_now("DELETE FROM hlstats_Plugin_Settings WHERE plugin = ? AND keyname = ?", $p->{site}, $key);
+        next if defined $done;
+        _report("$p->{name}: the queries of its award $code cannot be written in hlstats_Plugin_Settings: " . ($DBI::errstr || 'the database said no'), 1);
+        return 0;
+    }
+    return 1;
+}
+
+# Whether a game is in the database (hlstats_Games): a plugin adds its actions and its awards to those only
+sub _is_game
+{
+    my ($game) = @_;
+    my $sth = main::query_now("SELECT code FROM hlstats_Games WHERE code = ?", $game) or return 0;
+    my ($there) = $sth->fetchrow_array;
+    $sth->finish;
+    return defined $there ? 1 : 0;
+}
+
+# A name or a verb a plugin gives: one line, 128 characters at most, else what it is by default
+sub _text
+{
+    my ($text, $default) = @_;
+    return $default unless defined $text && !ref $text;
+    $text = "$text";
+    $text =~ s/[\x00-\x1f\x7f]+/ /g;
+    $text =~ s/^\s+|\s+\z//g;
+    return length $text ? substr($text, 0, 128) : $default;
+}
+
+# The daemon stops, however it does (a signal, the KILL of the admin pages, the end of an import, an error)
+END {
+    if ($$ == $pid && $listeners{shutdown}) {
+        local $?;
+        fire('shutdown', server => undef, addr => '');
+    }
+}
+
+
+#
+# The promise HLZ::ask() gives a plugin: a Mojo::Promise that remembers whose it is. The code given to then(),
+# catch() and finally() is called the way a hook is: as that plugin (HLZ::tell(), HLZ::problem()... know who calls),
+# with its errors caught and printed under its name, and not at all once the plugin is switched off. The promises
+# made from it (then(), all(), race()...) are its own too.
+#
+
+package HLZ::Promise;
+
+use Mojo::Base 'Mojo::Promise';
+
+sub clone
+{
+    my ($self) = @_;
+    my $new = $self->SUPER::clone;
+    $new->{hlz_plugin} = $self->{hlz_plugin};
+    return $new;
+}
+
+sub then
+{
+    my ($self, $resolve, $reject) = @_;
+    return $self->SUPER::then(_as_plugin($self, $resolve), _as_plugin($self, $reject));
+}
+
+sub finally
+{
+    my ($self, $code) = @_;
+    return $self->SUPER::finally(_as_plugin($self, $code));
+}
+
+sub _as_plugin
+{
+    my ($self, $code) = @_;
+    my $p = $self->{hlz_plugin};
+    return $code unless ref $code eq 'CODE' && $p;
+    return sub {
+        my @args = @_;
+        my @out;
+        HLZ::_call($p, "rcon answer", sub { @out = $code->(@args) });
+        return @out;
+    };
+}
+
+1;

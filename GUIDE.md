@@ -12,7 +12,6 @@ To open the admin panel: **Admin** at the bottom of the website. With Steam admi
 - [Add a server](#add-a-server)
 - [Configure a server](#configure-a-server)
 - [After a change: reload the daemon](#after-a-change-reload-the-daemon)
-- [Check the load: the profiler](#check-the-load-the-profiler)
 
 ---
 
@@ -42,10 +41,10 @@ To open the admin panel: **Admin** at the bottom of the website. With Steam admi
 The website shows the bans of SourceBans (Source and CS2 servers) and AMXBans (GoldSrc servers), read from their
 own databases.
 
-1. **The databases**, in the website's `config.php`: `DB_SBNAME` for SourceBans and `DB_AMXNAME` for AMXBans, with
-   their table prefix (`DB_SBPREFIX` is `sb`, `DB_AMXPREFIX` is `amx`). They must be on the database server of
+1. **The databases**, in **Admin › Plugins › HLZBans**: a database for SourceBans and one for AMXBans, with their
+   table prefix (`sb` and `amx` when none is given). They must be on the database server of
    HLstatsZ, and its `DB_USER` must have all rights on them. HLstatsZ's own database will do.
-2. **Bans > Bans Settings** checks them. A database or tables that don't exist yet: create them there.
+2. The same page checks them. A database or tables that don't exist yet: create them there.
    For SourceBans, enter your Steam ID as its owner: you manage the bans on the website after **Sign in with Steam**
    (`STEAM_API` in `config.php`).
 3. **The plugin on the game servers** uses the same database and prefix:
@@ -109,7 +108,7 @@ settings do:
 | **ShowStats** | `1`: now and then (every 2,500 log lines), everyone reads *HLstatsZ - Tracking N players with K kills and H headshots*. |
 | **TrackServerLoad** | `1`: every 5 minutes, saves the players, FPS and uptime: the server load graphs on the website. |
 | **MinPlayers** | With fewer players than this on the server, kills and actions give no points: nobody farms points on an empty server. |
-| **IgnoreBots** | `1`: bots are left out, and kills on bots give no points. `0`: bots are ranked like players. `-1`: bots are ranked like players, but hidden from the stats and the website (recommended with Left 4 Dead). |
+| **IgnoreBots** | `1`: bots are left out, and kills on bots give no points. A bot is no opponent either: while the players have nobody but bots against them (all in the same team, or one player alone with bots), nothing counts, no bonus for the bomb or the round, until a player joins another team. `0`: bots are ranked like players. `-1`: bots are ranked like players, but hidden from the stats and the website (recommended with Left 4 Dead, and for any game played against bots only). |
 | **SkillMode** | How many points a victim loses: `0` as many as the killer wins, `1` ¾, `2` half, `3` ¼, `4` none. |
 | **BonusRoundIgnore** | `1`: kills after a round is won don't count (TF2 humiliation). **BonusRoundTime**: its length in seconds (`mp_bonusroundtime`), in case the start of the next round isn't seen. |
 | **UpdateHostname** | `1`: the website takes the server's name from its `hostname`. `0`: it keeps the name set in **Edit Servers**. |
@@ -152,68 +151,3 @@ settings or one marked `*`: **Tools > Daemon Control > Reload Configuration**, o
 
 Daemon Control reaches a daemon on the same machine as the website. On another machine, it needs the
 **Key to use when sending remote commands to Daemon** (HLstats Settings), and the daemon restarted once.
-
----
-
-## Check the load: the profiler
-
-HLstatsZ is light, and it can show it. The profiler makes the daemon time its own work, and a page turns that
-into a plain answer: how busy it is, and how many game servers it has room for on your machine.
-Use it out of curiosity, before adding servers, before choosing a smaller (or bigger) VPS, or if you a developper.
-
-### Run it
-
-1. In `hlstats.conf`, set `Profile 1`, and restart the daemon (`hlstatsz.ps1` or `hlstatsz.sh`, then `1`).
-2. Let it run while your game servers are busy. An evening is good, a whole day is better.
-3. Open `profile/hlstatsz_profile_viewer.html` in a browser, click **Open log…** and pick
-   `hlstatsz_profile.log`, in the same `profile` folder, or drop it on the page.
-   With a `hlstatsz_profile.old.log` next to it, open both together to see further back.
-4. When you are done, set `Profile 0` and restart the daemon.
-
-A daemon on Linux: copy the log to your PC with WinSCP, and open the viewer from the HLstatsZ ZIP.
-
-The profiler is safe to leave on for a while: the log is limited to two files of 5 MB, and with nothing to do the
-daemon writes one short line a minute. The page reads the log in your browser, works without internet, and
-sends nothing anywhere.
-
-### Read it
-
-**The verdict**, at the top, is the answer in one line:
-
-| Verdict | What it means |
-|---|---|
-| **Good**: handles the load well | Nothing to do. |
-| **Watch**: keeps up, but… | It keeps up. The lines under the verdict say what to look at before adding servers. |
-| **Overloaded**: runs out of time at peak | Log lines wait at the busiest moments. The lines under the verdict say what takes the time. |
-| **No verdict** | Nothing happened in this period: leave the profiler on while players are on the servers. |
-
-With it: the peak in log lines a second, how busy the daemon was then (in % of its time), and the **ceiling**:
-the lines a second this machine can take.
-
-**Capacity** turns the ceiling into game servers: how many it can handle **with ease** (70% busy), and its
-**limit** (100% busy). It counts as if every server were full and busy at the same moment, which never happens:
-more fit in practice. Your servers aren't like the ones it assumes? Change **Lines a second from one busy server**.
-
-**Whole log**, **Busiest hour** and **Last hour** choose the period. Drag across a chart to zoom on a moment.
-
-**Timeline** and **Time budget** show where the time goes: handling the log lines, the database, RCON, lookups.
-
-### When it says something
-
-Most of the time the cause is around HLstatsZ, not in it, and the fix is one setting:
-
-| It says | What to do |
-|---|---|
-| **Its own output is expensive** | `DebugLevel 0` in `hlstats.conf`. Debug output is for setting up, not for every day. |
-| **Slow query** | The database is short of memory: the [database settings](INSTALL.md#database-settings-recommended) of INSTALL.md. An old database full of events: lower **HLstats automatically removes older events** ([HLstats Settings](#hlstats-settings)). |
-| **Short of processor time** | Another program takes the CPU, the VPS is thin, or the machine is swapping. HLstatsZ on a game server's machine? Move it next to the database. |
-| **Pauses**, with RCON as the cause | A game server is slow to answer, or its RCON password is wrong: check the server in **Edit Servers**. |
-| **Lookups are expensive** | GeoIP, DNS or server queries are slow: check the machine's DNS. |
-| **Started … after a run that did not stop normally** | The daemon was killed or crashed: [see what it says](INSTALL.md#something-doesnt-work). |
-
-### When you done geeking
-- Stop it: Profile 0 to avoid unnecessary resource usage, and **restart** the daemon.
-- Share the project and give it a star.
-
-
-Asking for help on [snipezilla.com](https://snipezilla.com)? Attach the profile log: it says more than any description.

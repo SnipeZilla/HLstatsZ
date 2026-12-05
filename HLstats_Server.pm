@@ -50,6 +50,7 @@ sub new
     $self->{hlstats_url}    = "";
     $self->{publicaddress}  = $publicaddress;
     $self->{play_game}      = -1;
+    $self->{realgame}       = defined $realgame ? lc $realgame : '';    # the code of its real game: "css", "tf", "cs2"
 
     $self->{last_event}     = 0;
     $self->{last_check}     = 0;
@@ -59,6 +60,7 @@ sub new
     $self->{server_map}    = "";
     $self->{numplayers}    = 0;
     $self->{num_trackable_players} = 0;
+    $self->{only_bots}     = 0;    # its players have nobody but bots against them (updateOpposition)
     $self->{num_players_load} = 0;
     $self->{minplayers}    = 6;
     $self->{maxplayers}    = $maxplayers;
@@ -450,6 +452,11 @@ sub dorcon_multi
             foreach (@commands)
             {
                 ::printEvent("RCON", $_, 3,"$self->{address}:$self->{port}");
+                # (nothing reads the answer: not waited for, as dorcon())
+                if (!$wants_answer && $rcon_obj->can('execute_nowait')) {
+                    $rcon_obj->execute_nowait($_);
+                    next;
+                }
                 $result = $rcon_obj->execute($_);
             }
         }
@@ -810,7 +817,8 @@ sub set_status
         }
 
         $servhostname = ::utf8_text($servhostname);
-        if (($self->{update_hostname} > 0) && ($self->{name} ne $servhostname) && ($servhostname)) {
+        # Not while a plugin holds the name ({keep_name}): a plugin can change hostname for a limited period of time
+        if (($self->{update_hostname} > 0) && ($self->{name} ne $servhostname) && ($servhostname) && !$self->{keep_name}) {
             $self->{name} = $servhostname;
             $update++;
         }
@@ -1528,7 +1536,41 @@ sub updatePlayerCount
         $self->{num_players_load} = $self->{num_players_load} > $trackable ? $self->{num_players_load} : $trackable;
     }
 
+    $self->updateOpposition();
     $self->flush_player_count();
+}
+
+#
+# Whether the players of the server have nobody but bots against them ({only_bots}): they are all on the same side,
+# and a bot plays on another. On a server that ignores bots (IgnoreBots 1) nothing counts then, a bonus as little as
+# a kill (rankingOff in hlstats.pl): a bot is no more an opponent than it is a player. With one player on another
+# side it is a game again, whatever the number of bots.
+# A side is a team. Players without a team (a deathmatch) are each a side of their own, as for sameTeam(). Those who
+# watch are on no side, and a bot without a team (SourceTV, before it watches) is against nobody who has one.
+# Worked out when the players or their teams change: with updatePlayerCount(), and when a bot changes team.
+#
+
+sub updateOpposition
+{
+    my ($self) = @_;
+
+    $self->{only_bots} = 0;
+    my ($side, @bots);
+    foreach my $player (values %{$self->{srv_players}}) {
+        if ($player->{is_bot} == 1) {
+            push(@bots, $player->{team}) if ::isTrackableTeam($player->{team});
+        } elsif ($player->{trackable} == 1) {
+            return if defined $side && !::sameTeam($side, $player->{team});    # players on two sides
+            $side = $player->{team};
+        }
+    }
+    return unless defined $side;
+    foreach my $team (@bots) {
+        next if $team eq "Unassigned" && $side ne "Unassigned";
+        next if ::sameTeam($side, $team);
+        $self->{only_bots} = 1;
+        return;
+    }
 }
 
 1;

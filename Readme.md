@@ -2,124 +2,79 @@
 
 **Real-time player stats and rankings for GoldSrc, Source and Counter-Strike 2 servers.**
 
-HLstatsZ is the HLstatsX you know, kept alive and brought up to date. Your players get their rank, their points
-after each kill, awards, and a website with their whole history. You get one small program that takes the logs of
-all your game servers and never needs watching.
+HLstatsZ is the HLstatsX you know, kept alive and brought up to date. Players get their rank, points after each
+kill, daily awards, and a website with their whole history: a reason to come back to your server. You get one
+small daemon that never needs watching.
 
-It is the only active HLstatsX fork with ***native*** **Counter-Strike 2 support**, through Valve's HTTP log
-transport, and it still runs every GoldSrc and Source game that HLstatsX:CE did.
+It is the only active HLstatsX fork with ***native*** **Counter-Strike 2 support**, and it still runs every
+GoldSrc and Source game HLstatsX:CE did. Hosting companies, internet cafés and gaming communities use it around
+the world.
 
 | | |
 | --- | --- |
-| **[INSTALL.md](INSTALL.md)** | Install it on Windows or Linux, step by step, with every command to copy and paste. |
-| **[GUIDE.md](GUIDE.md)** | The settings worth knowing: add a server, bans, rankings, the profiler. |
-| **[HLstatsZ web](https://github.com/SnipeZilla/hlstatsz-web)** | The website that shows the stats, with its installer for the database. |
-| **[HLstatsZ Classics](https://github.com/SnipeZilla/HLstatsZ-Classics)** | The CS2 plugin (CounterStrikeSharp), with SourceBans. |
+| **[INSTALL.md](INSTALL.md)** | Install on Windows or Linux, step by step, with every command to copy and paste. |
+| **[GUIDE.md](GUIDE.md)** | The settings worth knowing: add a server, configure it, bans. |
+| **[HLstatsZ Web](https://github.com/SnipeZilla/hlstatsz-web)** | The website that shows the stats, with its installer for the database. |
+| **[HLstatsZ Plugins](https://github.com/SnipeZilla/hlstatsz-plugins)** | ELO, KAST, Matches, Advertisement, bans: ready to use. |
+| **[Amxmodx Sourcemod Cssharp](https://github.com/SnipeZilla/hlstatsz-plugins)** | in game plugins. |
 
----
+## Why HLstatsZ
 
-## Why people stay with it
-
-- **Players like it.** Points after a kill, `rank` and `top10` in the chat, awards every day, a rank to defend:
-  it gives people a reason to come back to your server.
-- **Already on HLstatsX:CE? Keep everything.** HLstatsZ uses your database as it is: same players, same history,
+- **Already on HLstatsX:CE? Keep everything.** Point the daemon at your database: same players, same history,
   same plugins on the game servers.
-- **One daemon for all your servers.** CS 1.6, TF2 and CS2 side by side, on one port, in one process.
-- **Set it up and forget it.** It starts with the machine, starts again by itself if it stops, reconnects by itself
-  when a connection goes stale, and runs the daily awards and bans without cron.
-- **Windows and Linux**, with MariaDB or MySQL.
+- **One daemon for all your servers.** CS 1.6, TF2 and CS2 side by side, on one port.
+- **Set it up and forget it.** It starts with the machine, restarts and reconnects by itself, and runs the daily
+  awards and bans without cron.
+- **Light on your game servers.** Run it next to the database, not on a game server: a game server only sends
+  its log lines. Windows or Linux, MariaDB or MySQL.
 
-## Light, and you can check
+## Plugins
 
-Stats daemons have a reputation of being heavy. This one is built to stay out of the way:
+Plugins run in the daemon, not in your game servers. They work from what HLstatsZ knows (every player, every kill
+and where it happened), the logs of the game, RCON, the web and more.
 
-- **It never waits.** The daemon is event-driven (Mojolicious): logs, timers and RCON answers are handled as they
-  come, and a busy server never holds back the others.
-- **It writes in batches.** Events are queued and inserted together, so the database does a few big writes
-  and not thousands of small ones.
-- **Housekeeping comes last.** Cleanup, snapshots and saves run on timers, after the incoming logs.
-- **It doesn't touch your game servers.** It runs next to the database. A game server only sends its log lines,
-  as it does for any log address.
+- **A plugin cannot crash the daemon.** Its errors are caught: one that fails to load is left out, one that
+  keeps failing is switched off, and the daemon goes on.
+- **It does what an in-game plugin can't.** e.g. Our Training plugin makes bots move like human players on any map,
+  with no navigation mesh: the daemon works out where they go from thousands of real kills. Too much calculation
+  for a game server, which only gets the result via RCON.
+- **It is future proof.** Most plugins need nothing in game: they print to the player, so a game update has nothing to
+  break.
 
-Don't take our word for it: **HLstatsZ has a profiler built in.** Set `Profile 1` in `hlstats.conf`, restart, let it
-run while your servers are busy, and drop the log on the viewer page that comes with it. It tells you, for *your*
-machine:
+Ready to use: **ELO** (a FACEIT-like ladder), **KAST** (round-by-round impact), **Matches** (clan challenges and
+tournaments), **Advertisement** and **HLZBans**, in
+[HLstatsZ Plugins](https://github.com/SnipeZilla/hlstatsz-plugins). Or [write your own](plugins/hlstatsz/Readme.md).
 
-- how busy the daemon is at your peak hour, in % of its time;
-- how many log lines a second it can take before it reaches its limit;
-- **how many game servers it can handle with ease**, and where its limit is;
-- what it is waiting for, when it waits: the database, RCON, a slow query, the processor.
+## Under the hood
 
-The viewer is one HTML page that works offline: your log is read in your browser and goes nowhere. The log is
-limited to about 10 MB, so it is safe to leave on for a day, even on a small VPS.
-How to use it: [Check the load](GUIDE.md#check-the-load-the-profiler) in GUIDE.md.
+Perl + [Mojolicious](https://mojolicious.org): one non-blocking event loop.
 
----
+- **Async I/O.** UDP (GoldSrc, Source) and HTTP (CS2) logs on one port, each in its own queue: a busy server
+  never holds back the others.
+- **Promises.** The daemon and its plugins ask a game server or a website and go on: the answer is handled when
+  it comes.
+- **Batched writes.** A few big inserts, not thousands of small ones.
+- **Hardened.** `use strict` everywhere, no `eval` on database settings, log bytes always decoded.
 
-## What's inside
+## Measure it: the profiler
 
-<details>
-<summary>For the curious: what changed since HLstatsX:CE</summary>
+Stats daemons have a reputation of being heavy. Measure this one: set `Profile 1` in `hlstats.conf`, restart, let
+it run while your servers are busy, then open `profile/hlstatsz_profile_viewer.html` and drop
+`hlstatsz_profile.log` (same folder) on it. For *your* machine, it shows:
 
-- **Two protocols, one port.** GoldSrc and Source logs arrive over UDP, CS2 logs over HTTP. Both are listened to
-  on the same port and feed the same parser.
-- **Non-blocking by design.** UDP and HTTP each have their own queue. A burst of CS2 traffic never starves the
-  UDP servers, or the other way round, and neither blocks the main loop.
-- **Buffered batch INSERTs.** Events queue up and flush in bulk, which keeps the write pressure on InnoDB low at
-  high log rates.
-- **Hardened code and config loading.** `use strict` everywhere, no `eval` to apply the settings read from the
-  database, and raw log bytes are always decoded: a bad value in the database can't inject code in the daemon.
-- **CS2 userid handling.** CS2 gives every connecting player `userid=0` first, then the real one. The daemon
-  follows the player through the change.
-- **Socket health-check.** A stale connection is detected and opened again, without a restart.
-- **Built-in daily job.** Awards and bans run once a day from the daemon itself.
-- **MariaDB or MySQL**, with InnoDB-optimised queries.
-- **GeoIP2.** Optional GeoIP2-City lookup, for the players' location and the map on the website.
-- **Profiler.** Off by default, one line in `hlstats.conf` to turn on.
+- how busy the daemon is at your peak hour, and **how many game servers it can handle**;
+- what it waits for: the database, RCON, a slow query, the processor;
+- **what each plugin costs**, hook by hook.
 
-</details>
-
-> **Why Perl + Mojolicious?**
-> A stats daemon reads log lines all day, and matching text is what Perl does best. Mojolicious brings the modern
-> part: an actively maintained, non-blocking event loop for the sockets, the timers and the HTTP listener CS2 needs.
-> Together: a small, stable daemon made to run for months.
-
----
-
-## FAQ
-
-**Where should I run HLstatsZ?**
-On the machine that hosts your database, not on a game server. HLstatsZ works with the database all the time, so
-it belongs next to it, and your game servers keep their CPU for the game.
-
-**How many game servers can one daemon take?**
-All of yours go in a single process, and communities run it with many. The exact number depends on your machine
-and on how busy your servers are, so measure it: the [profiler](GUIDE.md#check-the-load-the-profiler) gives you
-the figure.
-
-**I run HLstatsX:CE. Can I switch?**
-Yes. Keep your database, point the daemon at it, and your game servers keep sending their logs to the same port.
-For the website, [HLstatsZ web](https://github.com/SnipeZilla/hlstatsz-web) brings an old database up to date, or
-keep the frontend you have.
-
-**Why don't the daily awards run?**
-Set `PathPerl` and `PathAwards` (and `PathBans` for the bans) in `hlstats.conf`. The daemon runs them once a day
-by itself.
-
-**Who's using it?**
-Hosting companies, internet cafés and gaming communities around the world.
-
----
+The viewer works offline: your log is read in your browser and goes nowhere. It never takes more than about
+10 MB.
 
 ## Also from SnipeZilla
 
-**[SZM, SnipeZilla Server Manager 2](https://github.com/SnipeZilla/szm)**: the game servers themselves, managed
-from a web page. It installs them, updates them when Steam has a new version, and starts them again after a
-crash. One file to run, on Windows, and on Linux too: no PHP, web server or database to install. It also installs
-SourceMod, AMX Mod X and CounterStrikeSharp, which the HLstatsZ plugins need. A good match: Szm keeps the servers
-up, HLstatsZ keeps the score.
-
----
+**[SZM, SnipeZilla Server Manager 2](https://github.com/SnipeZilla/szm)**: your game servers installed, updated
+and started again after a crash, from a web page. It also installs SourceMod, AMX Mod X and CounterStrikeSharp,
+which the HLstatsZ plugins need. One file to run, on Windows and Linux. SZM keeps the servers up, HLstatsZ keeps
+the score.
 
 ## Lineage
 

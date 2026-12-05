@@ -32,6 +32,7 @@ use Getopt::Long;
 use DBI;
 use Encode;
 use File::Spec;
+use Scalar::Util ();
 
 require "$opt_libdir/ConfigReaderSimple.pm";
 do "$opt_libdir/HLstats.plib";
@@ -332,6 +333,8 @@ sub DoAwards
 {
     print "++ Processing awards... ";
     
+    # (not the awards a plugin gives itself, awardType Z: HLZ::give_award says who has them. Those a plugin counts,
+    # awardType D, are given from its queries: plugin_daily_award())
     my $resultAwards = query_now("
         SELECT
             hlstats_Awards.awardId,
@@ -344,6 +347,7 @@ sub DoAwards
             hlstats_Games.code = hlstats_Awards.game
         WHERE
             hlstats_Games.hidden='0'
+            AND hlstats_Awards.awardType <> 'Z'
         ORDER BY
             hlstats_Awards.game,
             hlstats_Awards.awardType
@@ -409,8 +413,21 @@ sub DoAwards
         )
     ");
 
+    # The daily awards the plugins count from their own tables, and the days they are counted for: the same as the
+    # others, the day before the date (yesterday), or the --numdays before it
+    my $plugin_awards = plugin_awards();
+    my ($first_day, $last_day) = query_now("
+        SELECT DATE_SUB($date_base, INTERVAL $opt_numdays DAY), DATE_SUB($date_base, INTERVAL 1 DAY)
+    ")->fetchrow_array;
+
     while( ($awardId, $game, $awardType, $code) = $resultAwards->fetchrow_array )
     {
+
+        if ($awardType eq "D")
+        {
+            plugin_daily_award($awardId, $game, $code, $plugin_awards->{$code}, $first_day, $last_day);
+            next;
+        }
 
         if ($awardType eq "O")
         {
@@ -886,6 +903,120 @@ sub DoAwards
         ");
 
     print "done\n";
+}
+
+#
+# hashref plugin_awards ()
+#
+# The daily awards the plugins count from their own tables (HLZ::daily_award, awardType D): code => { plugin, day,
+# total }, their queries of a day and of all time, as the daemon keeps them with the settings of each plugin
+# (award.<code>.day, award.<code>.total). Those of the plugins that are switched on (Manage Plugins) only. None in a
+# database without the tables of the plugins.
+#
+
+sub plugin_awards
+{
+    my %awards;
+    my $result = query_now("
+        SELECT COUNT(*) FROM information_schema.TABLES
+        WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('hlstats_Plugins', 'hlstats_Plugin_Settings')
+    ");
+    my ($tables) = $result ? $result->fetchrow_array : (0);
+    return \%awards unless $tables && $tables == 2;
+
+    $result = query_now("
+        SELECT s.plugin, s.keyname, s.value
+        FROM hlstats_Plugin_Settings AS s
+        INNER JOIN hlstats_Plugins AS p ON p.name = s.plugin AND p.state IN (1, 2)
+        WHERE s.keyname LIKE 'award.%'
+        ORDER BY s.plugin
+    ") or return \%awards;
+    while (my ($plugin, $key, $query) = $result->fetchrow_array) {
+        my ($code, $which) = $key =~ /^award\.([a-z][a-z0-9_]*)\.(day|total)\z/ or next;
+        # (each plugin has codes of its own: of two with the same code, the first one)
+        next if $awards{$code} && $awards{$code}{plugin} ne $plugin;
+        $awards{$code}{plugin} = $plugin;
+        $awards{$code}{$which} = $query;
+    }
+    return \%awards;
+}
+
+#
+# void plugin_daily_award (int awardId, string game, string code, hashref award, string first, string last)
+#
+# Who wins a daily award a plugin counts (awardType D), from its queries (plugin_awards()): that day, the first player
+# its query of a day lists for the days first to last; since the start, the first one its query of all time lists, on
+# the Global Awards page (nobody without one). A plugin that is switched off, or a query that fails, gives no winner
+# that day, and the Global Awards keep the one they had.
+#
+
+sub plugin_daily_award
+{
+    my ($awardId, $game, $code, $award, $first, $last) = @_;
+
+    my ($ran, $d_winner_id, $d_winner_count) = $award ? plugin_winner($award, 'day', $code, $game, $first, $last) : ();
+    exec_now("UPDATE hlstats_Awards SET d_winner_id = ?, d_winner_count = ? WHERE awardId = ?", $d_winner_id, $d_winner_count, $awardId);
+
+    my ($g_ran, $g_winner_id, $g_winner_count) = !$award ? () : defined $award->{total}
+        ? plugin_winner($award, 'total', $code, $game, $first, $last)
+        : (1);
+    exec_now("UPDATE hlstats_Awards SET g_winner_id = ?, g_winner_count = ? WHERE awardId = ?", $g_winner_id, $g_winner_count, $awardId)
+        if $g_ran;
+
+    if ($opt_verbose)
+    {
+        print "  - $code: " . ($d_winner_id ? "$d_winner_id ($d_winner_count)" : "nobody") . "\n";
+        print "  - $code: " . ($g_winner_id ? "$g_winner_id ($g_winner_count)" : $g_ran ? "nobody" : "as it was") . "\n";
+    }
+}
+
+#
+# list plugin_winner (hashref award, string which, string code, string game, string first, string last)
+#
+# Runs a query of a daily award of a plugin (which: day or total), with the code of the game and the days for :game,
+# :first and :last, and finds its winner: the first player it lists who is on the rankings of the game (not hidden,
+# seen on a server), with a count above 0 (rounded to a whole number). (1, playerId, count); (1) when it lists nobody
+# who is; (0) when the query fails, or is not one SELECT (printed).
+#
+
+sub plugin_winner
+{
+    my ($award, $which, $code, $game, $first, $last) = @_;
+
+    my $query = $award->{$which};
+    my $what  = "the $which query of $code ($game), of the plugin $award->{plugin}";
+    if (!defined $query || $query !~ /^\s*SELECT\s/i || $query =~ /[;?]/)
+    {
+        warn "-- $what is not one SELECT: it is not run\n";
+        return (0);
+    }
+    my %value = (game => $game, first => $first, last => $last);
+    my @bind;
+    $query =~ s/:(game|first|last)\b/push @bind, $value{$1}; '?'/ge;
+
+    local $dbh->{PrintError} = 0;
+    my $result = query_now($query, @bind);
+    if (!$result || $result->err)
+    {
+        warn "-- $what failed: " . ($DBI::errstr || "the database said no") . "\n";
+        return (0);
+    }
+    while (my ($playerId, $count) = $result->fetchrow_array)
+    {
+        next unless defined $playerId && $playerId =~ /^\d{1,10}\z/ && Scalar::Util::looks_like_number($count);
+        $count = int($count + 0.5);
+        next unless $count > 0;
+        my $player = query_now("
+            SELECT playerId FROM hlstats_Players
+            WHERE playerId = ? AND game = ? AND hideranking = 0 AND lastAddress <> ''
+        ", $playerId, $game) or next;
+        my ($ranked) = $player->fetchrow_array;
+        $player->finish;
+        next unless $ranked;
+        $result->finish;
+        return (1, $playerId + 0, $count);
+    }
+    return (1);
 }
 
 sub DoRibbons {

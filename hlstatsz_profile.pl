@@ -20,7 +20,10 @@
 # A line of the log:
 #   2026-11-09 08:20:07 dt=5.00s lines=507 (101/s) total=1112 servers=3 players=57 slots=96 top=212 busy=2388ms
 #       cpu=310ms stall=2012ms handle=375ms db=20ms (29 calls) rcon=2012ms (2 calls) rcon_sent=26ms (664 calls)
-#       lookup=0ms (0 calls) out=0ms (0 calls) timer=2013ms :: INSERT hlstats_Events_Frags n=11 15ms | ...
+#       lookup=0ms (0 calls) out=0ms (0 calls) timer=2013ms plugins=31ms (412 calls)
+#       :: INSERT hlstats_Events_Frags n=11 15ms | ...
+# and after it, when plugins ran in the interval:
+#   2026-11-09 08:20:07 plugins Match timer match_tick n=2 4.1ms (code 0.6ms) | Elo hook kill n=40 2.3ms (code 2.3ms) | ...
 #
 #   dt         length of the interval
 #   lines      log lines handled in the interval (total: since the daemon started)
@@ -30,8 +33,11 @@
 #   cpu        processor time used by the whole daemon
 #   stall      the longest time the daemon went without coming back to its event loop
 #   handle     handling the log lines (handleIncoming), with the database and rcon calls made from there
-#   timer      the periodic work (handleData) and what the daemon does with a game server's answer it did not wait
-#              for, with the database and rcon calls made from there
+#   timer      the periodic work (handleData, and the heartbeat of the plugins) and what the daemon does with a game
+#              server's answer it did not wait for, with the database and rcon calls made from there
+#   plugins    the code of the plugins (plugins/hlstatsz): their hooks, timers and the answers they asked for, without
+#              the database, rcon, lookups and output they wait for (those are in theirs). A hook the daemon fires
+#              while it handles a line is in handle too; their timers and answers are work of their own, in busy
 #   db         database statements
 #   rcon       rcon commands that wait for the game server's answer
 #   rcon_sent  rcon messages, and questions, sent without waiting for the answer
@@ -39,12 +45,17 @@
 #   out        writing the daemon's own output (DebugLevel)
 #   ::         the 8 statements that took the most time: name, number of calls, time
 #
-# db, rcon, rcon_sent, lookup and out do not overlap: the time spent in one is not counted in another.
+# The plugins line: the 8 plugin calls that took the most time. The plugin, what was called (hook <name>, timer <its
+# sub>, rcon answer, pings answer, web answer), the number of calls, their time with the database and rcon they waited
+# for (the other plugins they set off, a hook of HLZ::announce, count for those), and their code alone.
+#
+# db, rcon, rcon_sent, lookup, out and plugins do not overlap: the time spent in one is not counted in another.
 
 package HLstatsZ::Profile;
 
 use strict;
 use warnings;
+use B ();
 use Time::HiRes ();
 use Mojo::IOLoop;
 
@@ -119,8 +130,9 @@ $open->('>>') or die "cannot write $path: $!\n";
 ## The timers
 ##
 
-my %acc = map { $_ => [0, 0] } qw(handle timer db rcon sent lookup out);    # what => [ms, calls]
+my %acc = map { $_ => [0, 0] } qw(handle timer db rcon sent lookup out plugins);    # what => [ms, calls]
 my (%stmt, %label);                 # statement => [calls, ms]; exec_cache id => its name on the line
+my %plug;                           # plugin call => [calls, ms, ms of its code]
 my ($lines, $total, $busy) = (0, 0, 0);
 our $inside;                        # while a timed call runs: where the timed calls it makes add their time
 
@@ -186,6 +198,53 @@ $time->("${_}::execute_later",  'sent') for qw(TRcon BASTARDrcon);
 $time->($_, 'timer') for qw(main::cleanupPlayers HLstats_Server::set_status HLstats_Server::save_server_load);
 $time->($_, 'lookup') for qw(HLstats_Player::geoLookup HLstats_Server::update_server_loc main::queryServer);
 $time->('main::_dbg_flush', 'out');
+$time->('HLZ::_heartbeat', 'timer');
+
+# The plugins: each call of a plugin (a hook, a timer, an answer it asked for) goes through HLZ::_call. Its whole time
+# goes where the other timed calls go (in handle when the daemon fired the hook while it handled a line, else in
+# busy); its code alone, without the timed calls it made, is the plugins figure. A plugin call that sets off others
+# (HLZ::announce) is listed without them: they are listed apart.
+our $plugin;                        # while a plugin call runs: where the plugin calls it sets off add their time
+my $called = sub {
+    my ($p, $what, $code) = @_;
+    my $name = (defined $p->{name} ? $p->{name} : '?') . ' ' . (defined $what ? $what : '?');
+    # (a timer with its sub, when it has a name)
+    if (defined $what && $what eq 'timer' && ref $code eq 'CODE') {
+        my $gv  = eval { B::svref_2object($code)->GV };
+        my $sub = $gv && $gv->can('NAME') ? $gv->NAME : '';
+        $name .= " $sub" if length $sub && $sub ne '__ANON__';
+    }
+    return $name;
+};
+if (defined &HLZ::_call) {
+    no warnings 'redefine';
+    my $orig = \&HLZ::_call;
+    *HLZ::_call = sub {
+        my ($p, $what, $code) = @_;
+        return $orig->(@_) unless ref $p eq 'HASH' && !$p->{disabled};
+        my ($nested, $others) = (0, 0);
+        my $t0 = $now->();
+        {
+            local $inside = \$nested;
+            local $plugin = \$others;
+            $orig->(@_);
+        }
+        my $ms = ($now->() - $t0) * 1000;
+        if ($inside) { $$inside += $ms } else { $busy += $ms }
+        $$plugin += $ms if $plugin;
+        my $mine = $ms - $others;
+        my $code_ms = $ms - $nested;
+        $mine    = 0 if $mine < 0;
+        $code_ms = 0 if $code_ms < 0;
+        $acc{plugins}[0] += $code_ms;
+        $acc{plugins}[1]++;
+        my $s = $plug{ $called->($p, $what, $code) } ||= [0, 0, 0];
+        $s->[0]++;
+        $s->[1] += $mine;
+        $s->[2] += $code_ms;
+        return;
+    };
+}
 
 ##
 ## A line every $INTERVAL seconds
@@ -238,6 +297,7 @@ my $tick = sub {
         $probe_at = $t - $PROBE;
     }
 
+    # (the timers of the plugins run every few seconds, idle or not: their calls alone are no work to report)
     my $calls = 0;
     $calls += $acc{$_}[1] for qw(db rcon sent lookup out);
 
@@ -250,19 +310,27 @@ my $tick = sub {
         $idle_line->() if $idle;
         my @top = sort { $stmt{$b}[1] <=> $stmt{$a}[1] || $a cmp $b } keys %stmt;
         splice(@top, $TOP) if @top > $TOP;
+        my $at = $stamp->();
         $write->(sprintf(
             "%s dt=%.2fs lines=%d (%.0f/s) total=%d servers=%d players=%d slots=%d top=%d"
           . " busy=%.0fms cpu=%.0fms stall=%.0fms"
           . " handle=%.0fms db=%.0fms (%d calls) rcon=%.0fms (%d calls) rcon_sent=%.0fms (%d calls)"
-          . " lookup=%.0fms (%d calls) out=%.0fms (%d calls) timer=%.0fms :: %s\n",
-            $stamp->(), $dt, $lines, $dt > 0 ? $lines / $dt : 0, $total, $servers->(), $busy, $cpu_ms, $stall,
+          . " lookup=%.0fms (%d calls) out=%.0fms (%d calls) timer=%.0fms plugins=%.0fms (%d calls) :: %s\n",
+            $at, $dt, $lines, $dt > 0 ? $lines / $dt : 0, $total, $servers->(), $busy, $cpu_ms, $stall,
             $acc{handle}[0], @{ $acc{db} }, @{ $acc{rcon} }, @{ $acc{sent} }, @{ $acc{lookup} }, @{ $acc{out} },
-            $acc{timer}[0], join(' | ', map { sprintf('%s n=%d %.0fms', $_, @{ $stmt{$_} }) } @top)
+            $acc{timer}[0], @{ $acc{plugins} }, join(' | ', map { sprintf('%s n=%d %.0fms', $_, @{ $stmt{$_} }) } @top)
         ));
+        # The plugin calls of the interval: a line of their own (a viewer that does not know it skips it)
+        if (%plug) {
+            my @calls = sort { $plug{$b}[1] <=> $plug{$a}[1] || $a cmp $b } keys %plug;
+            splice(@calls, $TOP) if @calls > $TOP;
+            $write->(sprintf("%s plugins %s\n", $at, join(' | ', map { sprintf('%s n=%d %.1fms (code %.1fms)', $_, @{ $plug{$_} }) } @calls)));
+        }
     }
 
     @$_ = (0, 0) for values %acc;
     %stmt = ();
+    %plug = ();
     $lines = $busy = $stall = 0;
 };
 

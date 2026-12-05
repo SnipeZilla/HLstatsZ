@@ -54,10 +54,12 @@ require "$opt_libdir/HLstats_Server.pm";
 require "$opt_libdir/HLstats_Player.pm";
 require "$opt_libdir/HLstats_Game.pm";
 
-for my $plib (qw(HLstats_GameConstants HLstats HLstats_EventHandlers)) {
+for my $plib (qw(HLstats_GameConstants HLstats HLstats_EventHandlers HLstats_Plugins)) {
     do "$opt_libdir/$plib.plib";
     die "\n$plib.plib: $@\n" if $@;
 }
+# The event handlers tell the plugins (HLZ::fire): without it not a line would be handled
+die "\nHLstats_Plugins.plib: not found in $opt_libdir\n" unless defined &HLZ::fire;
 
 $|=1;
 Getopt::Long::Configure ("bundling");
@@ -79,6 +81,7 @@ our ($g_debug, $g_nodebug, $g_rcon, $g_rcon_ignoreself, $g_rcon_record);
 our ($g_stdin, $g_server_ip, $g_server_port, $g_timestamp, $g_cpanelhack);
 our ($g_event_queue_size);
 our ($g_profile);
+our ($g_plugins);
 our ($g_skill_maxchange, $g_skill_minchange, $g_skill_ratio_cap);
 our ($g_player_minkills, $g_onlyconfig_servers, $g_track_stats_trend);
 our ($g_global_banning, $g_log_chat, $g_log_chat_admins, $g_global_chat);
@@ -123,6 +126,8 @@ sub removePlayer
     }
 
     if ($deleteplayer == 1) {
+        HLZ::fire('player_leave', server => $g_servers{$saddr}, addr => $saddr,
+            player => $g_servers{$saddr}->{"srv_players"}->{"$id/$uniqueid"});
         $g_servers{$saddr}->{"srv_players"}->{"$id/$uniqueid"}->playerCleanup();
         delete($g_servers{$saddr}->{"srv_players"}->{"$id/$uniqueid"});
         if (!$dontUpdateCount)  # double negative, i know...
@@ -134,17 +139,49 @@ sub removePlayer
 
 sub checkBonusRound
 {
-   if ($g_servers{$s_addr}->{bonusroundtime} > 0 && ($::ev_remotetime > ($g_servers{$s_addr}->{bonusroundtime_ts} + $g_servers{$s_addr}->{bonusroundtime}))) {
-        if ($g_servers{$s_addr}->{bonusroundtime_state} == 1) {
+    # The server of the line being handled, or the one that is given (HLZ::not_counted): that one as its own last
+    # line left it, since its bonus round ends by the time of its lines
+    my $here   = $g_servers{$s_addr};
+    my $server = @_ ? $_[0] : $here;
+
+    if ((!@_ || (defined $here && $server == $here)) && $server->{bonusroundtime} > 0 && ($::ev_remotetime > ($server->{bonusroundtime_ts} + $server->{bonusroundtime}))) {
+        if ($server->{bonusroundtime_state} == 1) {
             printEvent("GAME", "Bonus Round Expired",3);
         }
-        $g_servers{$s_addr}->set("bonusroundtime_state",0);
+        $server->set("bonusroundtime_state",0);
     }
-    
-    if($g_servers{$s_addr}->{bonusroundignore} == 1 && $g_servers{$s_addr}->{bonusroundtime_state} == 1) {
+
+    if($server->{bonusroundignore} == 1 && $server->{bonusroundtime_state} == 1) {
         return 1;
     }
     return 0;
+}
+
+#
+# string rankingOff ([object server])
+#
+# Why the daemon counts nothing of what happens on the server of the line being handled (or the one that is given:
+# HLZ::not_counted), or "" when it counts:
+#   "PLUGIN name"    a plugin has its ranking off for now (HLZ::ranking_off)
+#   "NOTMINPLAYERS"  it has fewer players than its MinPlayers
+#   "NOOPPONENT"     it ignores bots (IgnoreBots 1), and its players have nobody but bots against them: a bot is no
+#                    more an opponent there than it is a player (HLstats_Server.pm, updateOpposition, keeps {only_bots})
+# It is what the event handlers write after "(IGNORED)", all of them: what is worth nothing for a kill is worth
+# nothing for a bonus either (the bomb defused, the round won), nor for a suicide. Without a plugin that asked, a
+# server does not carry {ranking_off}: its players decide, as they always did.
+# (It is asked for every line, also from inside a loop over the players of the server: it does not go through them.)
+#
+
+sub rankingOff
+{
+    my $server = @_ ? $_[0] : $g_servers{$s_addr};
+    if ($server->{ranking_off}) {
+        my @plugins = HLZ::ranking_held($server);
+        return "PLUGIN " . join(", ", @plugins) if @plugins;
+    }
+    return "NOTMINPLAYERS" if $server->{num_trackable_players} < $server->{minplayers};
+    return "NOOPPONENT"    if $server->{only_bots} && $server->{ignore_bots} == 1;
+    return "";
 }
 
 sub is_number ($) { ( $_[0] ^ $_[0] ) eq '0' }
@@ -560,6 +597,7 @@ sub rewardTeam
                     );
                 $player->increment("skill", $reward, 1);
                 $player->increment("session_skill", $reward, 1);
+                HLZ::fire('points', player => $player, points => $reward, action => $actioncode, reason => 'team') if $reward;
                 $player->updateDB();
             }
             if ($player->{is_bot} == 0 && ($player->{userid} > 0  || $g_servers{$s_addr}->{play_game} == CS2()) && $player->{display_events} == 1) {
@@ -1416,6 +1454,7 @@ sub reloadConfiguration
 {
     flushAll();
     readDatabaseConfig();
+    HLZ::fire('config_reload', server => undef, addr => '');
 }
 
 sub flushAll
@@ -1914,6 +1953,7 @@ sub handleIncoming
                 printEvent("SERVER", "Auto-updating hostname is disabled", 1);
             }
             $g_servers{$s_addr}->get_game_mod_opts();
+            HLZ::fire('server_up');
         }
     }
 
@@ -1926,6 +1966,7 @@ sub handleIncoming
     }
 
     $g_servers{$s_addr}->set("last_event", $ev_unixtime);
+    HLZ::fire('line', line => $s_output);
 
     # Now we parse the events.
 
@@ -2893,7 +2934,8 @@ sub handleIncoming
                 );
             } else {
                 $ev_status = doEvent_WorldAction(
-                    $ev_obj_a
+                    $ev_obj_a,
+                    %ev_properties
                 );
                 if ($ev_obj_a eq "Round_Win" || $ev_obj_a eq "Mini_Round_Win") {
                     $ev_team = $ev_properties{"winner"};
@@ -3247,6 +3289,7 @@ sub handleData
             # Server is offline
             } elsif ($g_servers{$server}->{rcon_obj}->{rcon_err} >= 3 && $g_servers{$server}->{last_event}+599 < $ev_daemontime) {
                 ::printEvent("GAME", "Offline: Now destroying socket and deleting game object for $g_servers{$server}->{game}",1, $server);
+                HLZ::fire('server_down', server => $g_servers{$server}, addr => $server);
                 my $socket = $g_servers{$server}->{rcon_obj};
                 $socket->destroy() if $socket;
                 delete $g_servers{$server};
@@ -3482,6 +3525,7 @@ if ($opt_configfile && -r $opt_configfile) {
         "CpanelHack",            "g_cpanelhack",
         "EventQueueSize",        "g_event_queue_size",
         "Profile",               "g_profile",
+        "Plugins",               "g_plugins",
         "PathPerl",              "path_perl",
         "PathAwards",            "path_awards",
         "PathBans",              "path_bans"
@@ -3574,29 +3618,6 @@ DB_connect();
 readDatabaseConfig();
 buildEventInsertData();
 
-# Ensure hlstats_Players.lastPing exists
-my $col_exists = query_now("
-    SELECT 1
-    FROM INFORMATION_SCHEMA.COLUMNS
-    WHERE TABLE_SCHEMA = DATABASE()
-      AND TABLE_NAME = 'hlstats_Players'
-      AND COLUMN_NAME = 'lastPing'
-");
-
-my ($exists) = $col_exists->fetchrow_array;
-
-if (!$exists) {
-   printEvent("HLSTATSZ", "++ Adding lastPing column to hlstats_Players...",1);
-
-    exec_now("
-        ALTER TABLE hlstats_Players
-        ADD COLUMN lastPing INT UNSIGNED NULL DEFAULT NULL
-        AFTER lastAddress
-    ");
-
-    printEvent("HLSTATSZ", "++ lastPing column added.",1);
-}
-
 if ($opt_version) {
     print "\nhlstats.pl (HLstatsZ) Version $g_version\n"
         . "Real-time player and clan rankings and statistics for Half-Life 2\n"
@@ -3671,6 +3692,9 @@ if ($g_global_chat == 1) {
 printEvent("HLSTATSZ", "Event queue size is set to ".$g_event_queue_size, 1);
 
 %g_servers = ();
+
+# Plugins (HLstats_Plugins.plib): every *.plib of plugins/hlstatsz, none with "Plugins 0" in hlstats.conf
+HLZ::load_plugins("$opt_libdir/plugins/hlstatsz");
 
 printEvent("HLSTATSZ", "HLstatsZ is now running ($g_mode mode, debug level $g_debug)", 1);
 
