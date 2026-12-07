@@ -1122,15 +1122,26 @@ sub ask
 
 #
 # void HLZ::give_points (object player, number points)
+# void HLZ::give_points (int playerid, number points)
 #
-# Gives ranking points to a player who is on a server, or takes them (a negative number), the way the daemon
-# rewards an action: his skill and the skill of his session. The plugins are not told (no hook is fired).
+# Gives ranking points to a player, or takes them (a negative number), the way the daemon rewards an action: his
+# skill and the skill of his session. By his playerid (a season is over, he is not playing): on the server he is on,
+# else in the database. The plugins are not told (no hook is fired).
 #
 
 sub give_points
 {
     my ($player, $points) = @_;
-    return unless Scalar::Util::blessed($player) && Scalar::Util::looks_like_number($points) && $points != 0;
+    return unless Scalar::Util::looks_like_number($points) && $points != 0;
+    if (!Scalar::Util::blessed($player)) {
+        my $playerid = $player;
+        return unless defined $playerid && !ref $playerid && $playerid =~ /^[1-9]\d{0,9}\z/;
+        ($player) = grep { !$_->{is_bot} && ($_->{playerid} || 0) == $playerid } map { players($_) } servers();
+        if (!$player) {
+            main::exec_now("UPDATE hlstats_Players SET skill = skill + ? WHERE playerId = ?", $points, $playerid);
+            return;
+        }
+    }
     # The time of the player's last event is left alone: this is not something he did
     $player->increment("skill", $points, 1);
     $player->increment("session_skill", $points, 1);

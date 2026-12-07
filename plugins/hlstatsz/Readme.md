@@ -313,7 +313,7 @@ HLZ::on('Match.end' => sub {
 | `HLZ::http_get(url => \&code)` | Asks a web address, without the daemon waiting for the answer. See [Asking the web](#asking-the-web). |
 | `HLZ::json_decode(text)` | The data of an answer that is JSON; `undef` of one that is not. |
 | `HLZ::can_https()` | Whether this Perl can ask an `https://` address (it needs the module IO::Socket::SSL). |
-| `HLZ::give_points(player, points)` | Gives ranking points to a player on a server, or takes them (negative). |
+| `HLZ::give_points(player, points)` | Gives ranking points to a player on a server, or takes them (negative). `HLZ::give_points(playerid, points)`: to a player who may not be playing (a season is over), on the server he is on, else in the database. |
 | `HLZ::player_action(player, code, ...)` | Writes that a player did an action of the plugin: it is with his actions, and an award of the game can count it each day. See [Awards](#awards). |
 | `HLZ::add_action(game, code, ...)` | Adds an action of the plugin to a game before a player does it, with its award: the award is on the award pages of the game from the start. See [Awards](#awards). |
 | `HLZ::give_award(game, code, [[playerid, count], ...], ...)` | An award the plugin gives itself (the end of a season): the first winner holds it. See [Awards](#awards). |

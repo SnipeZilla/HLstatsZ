@@ -67,6 +67,7 @@ our $db_host = "localhost";
 our $db_user = "";
 our $db_pass = "";
 our $db_name = "hlstats";
+our $g_plugins;    # Plugins of hlstats.conf: 0, the plugins are off (no plugin award is counted)
 
 my $date_ubase="";
 my $date_base="CURRENT_DATE()";
@@ -133,7 +134,8 @@ my %conf_directives = (
     "DBPassword",        "db_pass",
     "DBName",            "db_name",
     "DBDriver",          "db_driver",
-    "CpanelHack",        "opt_cpanelhack"
+    "CpanelHack",        "opt_cpanelhack",
+    "Plugins",           "g_plugins"
 );
 
 if (-r $opt_configfile)
@@ -414,8 +416,10 @@ sub DoAwards
     ");
 
     # The daily awards the plugins count from their own tables, and the days they are counted for: the same as the
-    # others, the day before the date (yesterday), or the --numdays before it
-    my $plugin_awards = plugin_awards();
+    # others, the day before the date (yesterday), or the --numdays before it. None with Plugins 0 in hlstats.conf:
+    # nothing of a plugin is counted then (plugins_off())
+    my $plugin_awards = plugins_off() ? {} : plugin_awards();
+    print "(Plugins 0: the awards of the plugins are skipped)... " if plugins_off();
     my ($first_day, $last_day) = query_now("
         SELECT DATE_SUB($date_base, INTERVAL $opt_numdays DAY), DATE_SUB($date_base, INTERVAL 1 DAY)
     ")->fetchrow_array;
@@ -425,7 +429,7 @@ sub DoAwards
 
         if ($awardType eq "D")
         {
-            plugin_daily_award($awardId, $game, $code, $plugin_awards->{$code}, $first_day, $last_day);
+            plugin_daily_award($awardId, $game, $code, $plugin_awards->{$code}, $first_day, $last_day) unless plugins_off();
             next;
         }
 
@@ -891,6 +895,10 @@ sub DoAwards
     }
 
 
+    # With the plugins off, the awards of the plugins (D: counted from their tables, Z: given by them) have nobody that
+    # day: none of them is won again by the winner of the last day they were counted. Their winner of all time stays.
+    exec_now("UPDATE hlstats_Awards SET d_winner_id = NULL, d_winner_count = NULL WHERE awardType IN ('D', 'Z')") if plugins_off();
+
     exec_now("
         INSERT IGNORE INTO 
             hlstats_Players_Awards 
@@ -903,6 +911,17 @@ sub DoAwards
         ");
 
     print "done\n";
+}
+
+#
+# bool plugins_off ()
+#
+# Whether the plugins are off: Plugins 0 in hlstats.conf, as the daemon reads it (HLZ::load_plugins).
+#
+
+sub plugins_off
+{
+    return defined $g_plugins && $g_plugins eq '0' ? 1 : 0;
 }
 
 #
