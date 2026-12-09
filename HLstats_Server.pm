@@ -1513,9 +1513,16 @@ sub updatePlayerCount
     my $trackable = 0;
 
     if ($self->{play_game} == L4D()) {
-        my $num = 0;
+        # Left 4 Dead is played with bots: where a bot counts as a player (IgnoreBots 0), a bot in a team counts towards
+        # MinPlayers as a player does (its bots have no user id: they are not trackable); with 1 or -1 it does not.
+        # The number of players and the server load are of the players only.
+        my $bots_count = ($self->{ignore_bots} // 1) == 0;
+        my ($num, $humans) = (0, 0);
         while (my($pl, $player) = each(%{$self->{srv_players}})) {
             if ($player->{trackable} == 1 && $player->{is_bot} == 0) {
+                $trackable++;
+                $humans++;
+            } elsif ($bots_count && $player->{is_bot} == 1 && ::isTrackableTeam($player->{team})) {
                 $trackable++;
             }
             if ($player->{userid} > 0) {
@@ -1524,7 +1531,7 @@ sub updatePlayerCount
         }
         $self->{numplayers} = $num;
         $self->{num_trackable_players} = $trackable;
-        $self->{num_players_load} = $self->{num_players_load} > $trackable ? $self->{num_players_load} : $trackable;
+        $self->{num_players_load} = $self->{num_players_load} > $humans ? $self->{num_players_load} : $humans;
     } else {
         $self->{numplayers} = scalar keys %{$self->{srv_players}};
         while (my($pl, $player) = each(%{$self->{srv_players}})) {

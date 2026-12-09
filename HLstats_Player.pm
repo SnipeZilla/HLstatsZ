@@ -224,7 +224,7 @@ sub check_history
                       || ($self->{userid} < 0 && $::g_servers{$srv_addr}{play_game} == CS2()))) ? 1 : 0;
 
     return 0 unless $pid && ($::g_stdin == 0 || $::g_timestamp > 0);
-    return 0 if $is_bot && ($::g_servers{$srv_addr}{ignore_bots} // 0);
+    return 0 if $is_bot;    # a bot has no history: it is never ranked, whatever IgnoreBots says
 
      $self->{last_history_day} = sprintf("%02d", $mday);
      my $sql1  = q{
@@ -299,9 +299,8 @@ sub insertPlayer
     my ($self, $playerid) = @_;
 
     my $srv_addr    = $self->{server};
-    my $ignore_bots = $::g_servers{$srv_addr}->{ignore_bots} // 0;
     my $is_bot      = $self->{is_bot};
-    my $hideranking = ($ignore_bots && $is_bot ? 1 : 0);
+    my $hideranking = ($is_bot ? 1 : 0);    # a bot is never ranked, whatever IgnoreBots says
 
     if ($playerid) {
         my $sql = q{
@@ -450,7 +449,6 @@ sub flushDB {
     my $serverid       = $self->{server_id};
     my $server_address = $self->{server};
     my $game           = $::g_servers{$srv_addr}->{game};
-    my $ignore_bots    = $::g_servers{$server_address}->{ignore_bots} // 0;
     my $is_bot         = $self->{is_bot};
 
     # Snapshot frequently used fields
@@ -529,7 +527,9 @@ sub flushDB {
     my $last_skill_change      = $self->{day_skill_change};
 
     # --- Players update (bot vs human) ---
-    my $hideranking = ($ignore_bots && $is_bot ? 1 : 0);
+    # A bot is never ranked, whatever IgnoreBots says. A player keeps how he is shown (hidden by an admin or by
+    # hlx_hideranking, flagged as banned: 1, 2), and is ranked again when he plays after he was inactive (3).
+    my $bot_flag = ($is_bot ? 1 : 0);
 
     my $query = q{
         UPDATE hlstats_Players
@@ -550,17 +550,17 @@ sub flushDB {
                last_skill_change= ?,
                death_streak     = IF(?>death_streak,?,death_streak),
                kill_streak      = IF(?>kill_streak,?,kill_streak),
-               hideranking      = ?,
+               hideranking      = IF(? = 1, 1, IF(hideranking = 3, 0, hideranking)),
                activity         = 100
          WHERE playerId = ?
     };
     ::exec_cache("player_flushdb_player_2", $query,
         $add_connect_time, $address, $ping, $name, $clan, $kills, $deaths, $suicides, $skill,
         $headshots, $shots, $hits, $teamkills, $::ev_unixtime, $last_skill_change,
-        $death_streak, $death_streak, $kill_streak , $kill_streak, $hideranking, $playerid
+        $death_streak, $death_streak, $kill_streak , $kill_streak, $bot_flag, $playerid
     );
 
-    if ($history_on && ((!$is_bot) || ($is_bot && !$ignore_bots))) {
+    if ($history_on && !$is_bot) {
         my $query = q{
             UPDATE hlstats_Players_History
                SET connection_time = connection_time + ?,
@@ -695,12 +695,9 @@ sub getAddress
 {
     my ($self) = @_;
     my $haveAddress      = $self->{address} ? 1:0;
-    my $ignore_bots      = $::g_servers{$self->{server}}->{ignore_bots} // 0;
 
-    if ( $self->{is_bot} ) {
-        if ($ignore_bots == 0) { $self->{address} = '127.0.0.1'; }
-        else { $self->{address} = ""; }
-    }
+    # A bot has no address: the rankings leave out who has none, whatever IgnoreBots says
+    $self->{address} = "" if $self->{is_bot};
 
     if (!$haveAddress && $::g_stdin == 0 && $self->{is_bot} == 0 &&
        ( $self->{userid} > 0 || $::g_servers{$self->{server}}->{play_game} == CS2())) {
@@ -917,7 +914,9 @@ sub updateTrackable
 {
     my ($self) = @_;
     
-    if ( (::isTrackableTeam($self->{team}) == 0) || ($::g_servers{$self->{server}}->{ignore_bots} && $self->{is_bot} == 1) || ($self->{userid} <= 0 && $::g_servers{$self->{server}}->{play_game} != CS2()) ) {
+    # A bot counts towards MinPlayers only where it counts as a player (IgnoreBots 0). The bots of Left 4 Dead have no
+    # user id: the server counts them itself (HLstats_Server.pm, updatePlayerCount)
+    if ( (::isTrackableTeam($self->{team}) == 0) || ($self->{is_bot} == 1 && ($::g_servers{$self->{server}}->{ignore_bots} // 1) != 0) || ($self->{userid} <= 0 && $::g_servers{$self->{server}}->{play_game} != CS2()) ) {
         $self->{trackable} = 0;
         return;
     }

@@ -397,7 +397,7 @@ HLZ::on(kill => sub {
 | | |
 |---|---|
 | `plugin` | A plugin has its ranking off (`HLZ::ranking_off()`). |
-| `players` | It has fewer players than its MinPlayers. A player counts once he is in a team; a bot only where bots count. |
+| `players` | It has fewer players than its MinPlayers. A player counts once he is in a team; a bot too where it counts as a player (IgnoreBots 0). |
 | `bots` | Its players have nobody but bots against them, and it ignores bots (IgnoreBots). |
 | `bonus_round` | A round is over and the next one has not started, on a server that ignores that time (BonusRoundIgnore). |
 | `bot` | Only when you give players too: one of them is a bot, on a server that ignores bots. |
@@ -794,10 +794,10 @@ They are the daemon's own objects. These fields are there to read:
 | `realgame` | The code of its real game: `css` for a server of your game `css-dm`. What tells the games apart, whatever a site named its own. |
 | `map` | The map it is on. |
 | `numplayers` | How many players it has, bots included. |
-| `num_trackable_players` | How many of them count towards MinPlayers: in a team, and not a bot where bots are ignored. |
+| `num_trackable_players` | How many of them count towards MinPlayers: in a team, and not a bot unless IgnoreBots is 0. |
 | `maxplayers` | Its player slots, as the game server shows them. 0 until it is known. |
 | `minplayers` | Its MinPlayers: with fewer players, nothing counts. |
-| `ignore_bots` | Its IgnoreBots. `1`: what a bot does, or what is done to one, is not counted. `0`: a bot counts as a player. `-1`: kills with bots count, and the bots stay out of the rankings. |
+| `ignore_bots` | Its IgnoreBots. `1`: what a bot does, or what is done to one, is not counted. `0`: a bot counts as a player: kills of and by bots count, and bots count towards MinPlayers. `-1` (any other value of the setting): kills of and by bots count, but bots do not count towards MinPlayers. Whatever it is, a bot is never ranked. |
 | `game_type` | `1` for deathmatch: every player is on his own, and a kill of a team mate is a kill. `0` otherwise. |
 | `mod` | The admin mod its game plugin runs under, as its settings say: `SOURCEMOD`, `AMXX`, `MANI`, `BEETLE`, `MINISTATS`, or `''`. |
 | `hlstats_url` | The address of the website, as its settings have it (HLStatsURL). |

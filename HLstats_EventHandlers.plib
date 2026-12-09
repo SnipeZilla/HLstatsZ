@@ -3007,7 +3007,7 @@ sub doEvent_Statsme
     }
     elsif ($player)
     {
-        if (($g_servers{$s_addr}->{ignore_bots} != 0) && ($player->{is_bot} == 1))
+        if ($player->{is_bot} == 1)    # a bot has no weapon stats, whatever IgnoreBots says
         {
             $desc = "(IGNORED) BOT: ";
         } else {
@@ -3095,7 +3095,7 @@ sub doEvent_Statsme2
     }
     elsif ($player)
     {
-        if (($g_servers{$s_addr}->{ignore_bots} != 0) && ($player->{is_bot} == 1))
+        if ($player->{is_bot} == 1)    # a bot has no weapon stats, whatever IgnoreBots says
         {
             $desc = "(IGNORED) BOT: ";
         } else {

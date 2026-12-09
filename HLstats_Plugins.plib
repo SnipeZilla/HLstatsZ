@@ -1519,7 +1519,7 @@ sub ranking_is_off
 # ranking, for a plugin that counts something of its own from a hook of what the game server logged (kill,
 # player_action, line...): those are fired whatever the daemon does with the line.
 #   'plugin'       a plugin has the ranking of the server off (HLZ::ranking_off())
-#   'players'      it has fewer players than its MinPlayers (in a team; bots only where they count)
+#   'players'      it has fewer players than its MinPlayers (in a team; a bot only where it counts as a player, IgnoreBots 0)
 #   'bots'         its players have nobody but bots against them, and it ignores bots (IgnoreBots)
 #   'bonus_round'  a round is over and the next one has not started, on a server that ignores that time
 #                  (BonusRoundIgnore)
