@@ -914,9 +914,8 @@ sub updateTrackable
 {
     my ($self) = @_;
     
-    # A bot counts towards MinPlayers only where it counts as a player (IgnoreBots 0). The bots of Left 4 Dead have no
-    # user id: the server counts them itself (HLstats_Server.pm, updatePlayerCount)
-    if ( (::isTrackableTeam($self->{team}) == 0) || ($self->{is_bot} == 1 && ($::g_servers{$self->{server}}->{ignore_bots} // 1) != 0) || ($self->{userid} <= 0 && $::g_servers{$self->{server}}->{play_game} != CS2()) ) {
+    # A bot never counts towards MinPlayers, whatever IgnoreBots says: with 0 his kills count, not he
+    if ( (::isTrackableTeam($self->{team}) == 0) || ($self->{is_bot} == 1) || ($self->{userid} <= 0 && $::g_servers{$self->{server}}->{play_game} != CS2()) ) {
         $self->{trackable} = 0;
         return;
     }
