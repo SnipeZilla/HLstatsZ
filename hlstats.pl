@@ -1915,10 +1915,10 @@ sub handleIncoming
             # updateTrackable) and is never ranked: no address, no history.
             #    1  what a bot does, or what is done to one, counts for nothing
             #    0  kills of and by bots count
-            # Any value but 0 is 1: none, an empty one, and the -1 of earlier versions too.
+            # Any value but 1 is 0: none, an empty one, and the -1 of earlier versions too.
             my $ignore_bots = $s_cfg{"IgnoreBots"} // "";
             $ignore_bots =~ s/^\s+|\s+$//g;
-            if ($ignore_bots eq "0") {
+            if ($ignore_bots ne "1") {
                 $g_servers{$s_addr}->set("ignore_bots", "0");
                 printEvent("SERVER", "Ignoring bots is disabled: kills with bots count, bots are not players for MinPlayers, out of the rankings", 1);
             } else {
