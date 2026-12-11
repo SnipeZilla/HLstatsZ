@@ -1543,7 +1543,6 @@ sub readDatabaseConfig()
         MinimumPlayersRank             => 0,
         Admins                         => "",
         SwitchAdmins                   => 0,
-        IgnoreBots                     => 0,
         SkillMode                      => 0,
         GameType                       => 0,
         BonusRoundTime                 => 0,
@@ -1912,21 +1911,19 @@ sub handleIncoming
                 printEvent("TEAMS", "Switching Admins on Auto-Team-Balance is disabled", 1);
             }
     
-            # IgnoreBots. Whatever it is, a bot is never ranked: no address, no history (HLstats_Player.pm).
+            # IgnoreBots, 1 or 0. Whatever it is, a bot never counts towards MinPlayers (HLstats_Player.pm,
+            # updateTrackable) and is never ranked: no address, no history.
             #    1  what a bot does, or what is done to one, counts for nothing
-            #    0  a bot counts as a player: kills of and by bots count, and bots count towards MinPlayers
-            #   -1  (or any other value) kills of and by bots count, but bots do not count towards MinPlayers
-            my $ignore_bots = $s_cfg{"IgnoreBots"} // 0;
+            #    0  kills of and by bots count
+            # Any value but 0 is 1: none, an empty one, and the -1 of earlier versions too.
+            my $ignore_bots = $s_cfg{"IgnoreBots"} // "";
             $ignore_bots =~ s/^\s+|\s+$//g;
-            if ($ignore_bots eq "1") {
+            if ($ignore_bots eq "0") {
+                $g_servers{$s_addr}->set("ignore_bots", "0");
+                printEvent("SERVER", "Ignoring bots is disabled: kills with bots count, bots are not players for MinPlayers, out of the rankings", 1);
+            } else {
                 $g_servers{$s_addr}->set("ignore_bots", "1");
                 printEvent("SERVER", "Ignoring bots is enabled", 1);
-            } elsif ($ignore_bots eq "0" || $ignore_bots eq "") {
-                $g_servers{$s_addr}->set("ignore_bots", "0");
-                printEvent("SERVER", "Ignoring bots is disabled: bots count as players, out of the rankings", 1);
-            } else {
-                $g_servers{$s_addr}->set("ignore_bots", "-1");
-                printEvent("SERVER", "Ignoring bots is disabled: kills with bots count, bots are not players for MinPlayers, out of the rankings", 1);
             }
             # Skill / Game Type / Mod
             $g_servers{$s_addr}->set("skill_mode", $s_cfg{"SkillMode"});
