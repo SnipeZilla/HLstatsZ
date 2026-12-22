@@ -280,7 +280,10 @@ sub setUniqueId
 
         # This is a new player. Create a new record for them in the Players
         $self->insertPlayer();
-        ::exec_now(q{INSERT IGNORE INTO hlstats_PlayerUniqueIds (playerId, uniqueId, game) VALUES (?, ?, ?)}, $self->{playerid}, $uniqueid, $game);
+        # An id left on player 0 (2.5.19 and older, after the database was restarted) is given to its player
+        ::exec_now(q{INSERT INTO hlstats_PlayerUniqueIds (playerId, uniqueId, game) VALUES (?, ?, ?)
+                     ON DUPLICATE KEY UPDATE playerId = IF(playerId = 0, VALUES(playerId), playerId)},
+                   $self->{playerid}, $uniqueid, $game) if $self->{playerid};
 
     }
 
@@ -636,8 +639,8 @@ sub flushDB {
         };
         ::exec_cache("player_flushdb_livestats", $query,
             $address, $steamid, $name,
-			$team, $map_kills, $map_deaths, $map_suicides, $map_headshots, $map_shots,
-			$map_hits, $is_dead, $has_bomb, $ping, $connected, $skill_change, $skill, $playerid);
+            $team, $map_kills, $map_deaths, $map_suicides, $map_headshots, $map_shots,
+            $map_hits, $is_dead, $has_bomb, $ping, $connected, $skill_change, $skill, $playerid);
     }
 
     # --- Reset in-memory counters & timestamps ---

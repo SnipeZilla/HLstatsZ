@@ -13,7 +13,7 @@ use strict;
 our ($g_version, %g_eventTables, $dbh, $db_driver, $db_name, $db_host, $db_user, $db_pass, $s_addr, $g_stdin, $g_debug);
 
 # HLstatsZ release version number
-$g_version = "3.0.2";
+$g_version = "3.0.3";
 
 my %stmt_cache = ();
 %g_eventTables = (
@@ -121,22 +121,25 @@ sub DB_connect {
               : "DBI:mysql:database=$db_name;host=$db_host";
 
     for my $attempt (1 .. 3) {
+        my $new;    # $dbh stays the old handle until there is a new one: without a handle nothing could reconnect later
         eval {
-            $dbh = DBI->connect(
+            $new = DBI->connect(
                 $dsn, $db_user, $db_pass,
                 {
                     RaiseError           => 0,
                     PrintError           => 1,
                     AutoCommit           => 1,
+                    # No auto reconnect of the driver: both crash (SIGSEGV) when the server is still away. db_lost() does it
                     ($db_driver eq 'mysql' ? (
                         mysql_enable_utf8mb4   => 1,
-                        mysql_auto_reconnect   => 1,
-                    ) : ( mariadb_auto_reconnect => 1,))
+                        mysql_auto_reconnect   => 0,
+                    ) : ( mariadb_auto_reconnect => 0,))
                 }
             );
         };
 
-        if ($dbh) {
+        if ($new) {
+            $dbh = $new;
             $dbh->do("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci") unless $db_driver eq 'mariadb';
             printEvent("MYSQL", "Connected to '$db_name' on '$db_host' as '$db_user' with $db_driver", 1);
             %stmt_cache = ();
@@ -200,7 +203,7 @@ sub exec_cache {
     unless ($stmt_cache{$query_id}->execute(@bind)) {
         my $lost = db_lost();
         printEvent("MYSQL", "Execute failed ($query_id):\n$sql\n$DBI::errstr", 1);
-        printEvent("MYSQL", print join(', ', @bind), 1);
+        printEvent("MYSQL", join(', ', @bind), 1);
         delete $stmt_cache{$query_id};
         # Once more when the connection is back
         DB_connect() if $lost;
